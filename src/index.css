@@ -104,3 +104,22 @@ button.help { background: #fff4e6; border-color: #ffd8a8; color: #d9480f; }
 .tl-icon { width: 32px; height: 32px; border-radius: 50%; background: #fff; border: 2px solid var(--border); display: grid; place-items: center; flex-shrink: 0; z-index: 1; font-size: 16px; }
 .timeline li.trip .tl-icon { background: #e7f5ff; border-color: #a5d8ff; }
 .timeline button.link { padding: 2px 0; color: var(--accent); text-decoration: none; font-weight: 600; }
+
+.toast.late, .toast.overdue { background: #d9480f; font-weight: 700; } .toast.journey { background: #1c7ed6; } .toast[class*='journey-done'] { background: #2b8a3e; }
+.tool-card { display: flex; flex-direction: column; gap: 8px; padding: 12px; margin: 4px 0 8px; border: 1px solid var(--border); border-radius: 12px; background: #fafbff; }
+.tool-card.journey { background: #e7f5ff; border-color: #a5d8ff; }
+.tool-card.journey.late { background: #fff4e6; border-color: #ffc078; }
+.tool-card select, .tool-card label select { width: 100%; }
+.tool-card .row button { flex: 1; }
+.links { list-style: none; margin: 4px 0; padding: 0; }
+.links li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.links button.link { color: var(--accent); text-decoration: none; font-weight: 600; padding: 2px 4px; }
+.schedules { padding: 10px 0 4px; border-top: 1px solid var(--border); margin-top: 8px; }
+.row.between { justify-content: space-between; align-items: center; }
+.schedules .row select { flex: 1; }
+input.time { width: auto; flex: 0 0 auto; padding: 7px 10px; }
+.day-picker { display: flex; gap: 4px; }
+.day-picker button { flex: 1; padding: 6px 0; font-size: 13px; }
+.share-panel { max-height: 45vh; }
+.share-panel .detail-head { display: flex; align-items: center; gap: 10px; padding: 4px 0 8px; }
+@media (min-width: 700px) { .share-panel { top: auto; bottom: 12px; } }

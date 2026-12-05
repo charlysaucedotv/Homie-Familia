@@ -19,6 +19,9 @@ la ubicación de tu familia vive sólo en tu servidor.
 - 🚦 **Aviso de “sin moverse”**: si alguien venía en camino y se detiene fuera de un lugar conocido (tráfico, descompostura, sin batería o sin señal).
 - ⚠️ **“Tengo un problema”**: aviso no urgente (llanta ponchada, descompostura) con la ubicación.
 - 🧭 **Cómo llegar**: abre Google Maps, Waze o Apple Maps con la ruta hasta esa persona.
+- 🕗 **Avisos con horario**: “avísame si Yoanni no está en la Escuela a las 8:00 (lunes a viernes)”.
+- 🚌 **Viaje vigilado**: “voy a Casa, llego en 40 min”. La familia ve el camino y la hora estimada de llegada; se cierra solo al llegar y, si no llega a tiempo, avisa a todos (y a quien viaja) con su ubicación.
+- 🔗 **Enlace temporal**: comparte tu ubicación 1, 4 u 8 horas con alguien que no tiene Homie, sin cuenta; caduca solo y puedes cortarlo cuando quieras.
 - ⏸️ Pausar la ubicación cuando quieras.
 - 📱 **Rastreo en segundo plano** con la app gratuita [OwnTracks](https://owntracks.org) (iOS/Android).
 - 📲 Instalable como app (PWA) desde el navegador del celular.
@@ -84,6 +87,7 @@ y ponlo detrás de un proxy con HTTPS (Caddy, Nginx, Cloudflare Tunnel…).
 | `PORT` | `3001` | Puerto HTTP |
 | `DATA_DIR` | `./data` | Carpeta de la base de datos SQLite |
 | `RETENTION_DAYS` | `30` | Días que se guarda el historial de ubicaciones |
+| `TZ_DEFAULT` | `America/Mexico_City` | Zona horaria si el teléfono no envía la suya (avisos con horario) |
 
 ## Notificaciones push
 
@@ -123,6 +127,11 @@ En Ajustes de la app web verás estos datos ya rellenados para cada persona.
 | PATCH | `/api/family` | Ajustes de familia (`speedLimit` en km/h y `stopAlertMinutes`; 0 = apagado) |
 | GET/POST | `/api/push/key`, `/api/push/subscribe`, `/api/push/unsubscribe`, `/api/push/test` | Notificaciones push |
 | POST | `/api/owntracks` | Endpoint para OwnTracks (Basic auth) |
+| POST/DELETE | `/api/schedules` | Avisos con horario (`userId`, `placeId`, `time` HH:MM, `days` 0-6, `tz`) |
+| POST | `/api/journeys` | Iniciar viaje vigilado (`placeId`, `minutes`, `tz`) |
+| POST | `/api/journeys/current/arrived\|extend\|cancel` | Terminar, pedir más tiempo (`minutes`) o cancelar |
+| GET/POST/DELETE | `/api/share` | Mis enlaces temporales (`minutes`: 5 a 1440) |
+| GET | `/api/public/share/:token` | Vista pública del enlace (sin cuenta); página en `/s/:token` |
 
 ## Privacidad
 

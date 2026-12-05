@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, initials, timeAgo } from '../api'
-import type { Member, Timeline, TimelineItem } from '../types'
+import type { Member, Place, Schedule, Timeline, TimelineItem } from '../types'
+import { SchedulesSection } from './Schedules'
 import { statusText } from '../status'
 
 const hm = (ts: number) => new Date(ts).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
@@ -31,6 +32,8 @@ function dayLabel(offset: number) {
 
 interface Props {
   member: Member
+  places: Place[]
+  schedules: Schedule[]
   onBack: () => void
   onFly: (lat: number, lon: number) => void
   onFit: (points: [number, number][]) => void
@@ -38,7 +41,7 @@ interface Props {
   onSavePlace: (lat: number, lon: number) => void
 }
 
-export function MemberDetail({ member, onBack, onFly, onFit, onRoute, onSavePlace }: Props) {
+export function MemberDetail({ member, places, schedules, onBack, onFly, onFit, onRoute, onSavePlace }: Props) {
   const [day, setDay] = useState(0)
   const [timeline, setTimeline] = useState<Timeline | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -84,6 +87,8 @@ export function MemberDetail({ member, onBack, onFly, onFit, onRoute, onSavePlac
           <a href={`https://maps.apple.com/?daddr=${dest}&dirflg=d`} target="_blank" rel="noreferrer">Apple Maps</a>
         </div>
       )}
+
+      <SchedulesSection member={member} places={places} schedules={schedules} />
 
       <div className="days">
         {[0, 1, 2, 3, 4, 5, 6].map((d) => (

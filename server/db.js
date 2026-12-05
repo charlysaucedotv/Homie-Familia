@@ -94,6 +94,47 @@ CREATE TABLE IF NOT EXISTS push_subs (
 );
 `)
 
+// Avisos con horario, viajes vigilados y enlaces temporales.
+db.exec(`
+CREATE TABLE IF NOT EXISTS schedules (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  family_id  INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  place_id   INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
+  time       TEXT NOT NULL,     -- 'HH:MM' en hora local
+  days       TEXT NOT NULL,     -- '1,2,3,4,5' (0 = domingo)
+  tz         TEXT NOT NULL,     -- zona horaria, p. ej. America/Mexico_City
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  last_date  TEXT,              -- último día local en que ya se revisó
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journeys (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  family_id       INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+  place_id        INTEGER REFERENCES places(id) ON DELETE SET NULL,
+  dest_name       TEXT NOT NULL,
+  dest_lat        REAL NOT NULL,
+  dest_lon        REAL NOT NULL,
+  dest_radius     REAL NOT NULL,
+  tz              TEXT NOT NULL,
+  start_ts        INTEGER NOT NULL,
+  eta             INTEGER NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'active', -- active | arrived | cancelled
+  overdue_alerted INTEGER NOT NULL DEFAULT 0,
+  ended_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_journeys_status ON journeys(status);
+
+CREATE TABLE IF NOT EXISTS share_links (
+  token      TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`)
+
 // Migraciones simples: agrega columnas nuevas si la base es de una versión anterior.
 function addColumn(table, column, definition) {
   const exists = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)
