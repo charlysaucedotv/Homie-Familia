@@ -5,6 +5,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { Server } from 'socket.io'
 import { db } from './db.js'
+import { buildTimeline, currentStatus, distanceMeters } from './timeline.js'
 import { vapidPublicKey, saveSubscription, removeSubscription, pushToUsers } from './push.js'
 import {
   hashPassword, verifyPassword, createSession, deleteSession,
@@ -24,15 +25,6 @@ const io = new Server(server)
 const now = () => Date.now()
 const room = (familyId) => `family:${familyId}`
 
-function distanceMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371000
-  const toRad = (d) => (d * Math.PI) / 180
-  const dLat = toRad(lat2 - lat1)
-  const dLon = toRad(lon2 - lon1)
-  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2
-  return 2 * R * Math.asin(Math.sqrt(a))
-}
-
 const publicUser = (u) => ({ id: u.id, name: u.name, username: u.username, color: u.color, familyId: u.family_id, sharing: !!u.sharing })
 
 function lastLocation(userId) {
@@ -41,11 +33,12 @@ function lastLocation(userId) {
 
 function memberView(u) {
   const places = db.prepare('SELECT place_id FROM presence WHERE user_id = ?').all(u.id).map((r) => r.place_id)
-  return { ...publicUser(u), location: u.sharing ? lastLocation(u.id) : null, inPlaces: places }
+  const status = u.sharing && u.family_id ? currentStatus(u.id, u.family_id) : null
+  return { ...publicUser(u), location: u.sharing ? lastLocation(u.id) : null, inPlaces: places, status }
 }
 
 function familyState(familyId) {
-  const family = db.prepare('SELECT id, name, invite_code AS inviteCode, speed_limit AS speedLimit FROM families WHERE id = ?').get(familyId)
+  const family = db.prepare('SELECT id, name, invite_code AS inviteCode, speed_limit AS speedLimit, stop_alert_minutes AS stopAlertMinutes FROM families WHERE id = ?').get(familyId)
   const members = db.prepare('SELECT * FROM users WHERE family_id = ? ORDER BY name').all(familyId).map(memberView)
   const places = db.prepare('SELECT id, name, lat, lon, radius FROM places WHERE family_id = ? ORDER BY name').all(familyId)
   const events = db.prepare('SELECT id, user_id AS userId, type, place_id AS placeId, message, ts FROM events WHERE family_id = ? ORDER BY ts DESC LIMIT 50').all(familyId)
@@ -60,9 +53,9 @@ function addEvent(familyId, userId, type, message, placeId = null) {
   io.to(room(familyId)).emit('event', event)
   // Notificación push a los demás miembros (al autor no le avisamos de lo que él mismo hizo).
   const recipients = db.prepare('SELECT id FROM users WHERE family_id = ? AND id IS NOT ?').all(familyId, userId).map((r) => r.id)
-  const urgent = type === 'sos'
+  const urgent = type === 'sos' || type === 'help'
   pushToUsers(recipients, {
-    title: urgent ? '🚨 SOS — Homie Familia' : 'Homie Familia',
+    title: type === 'sos' ? '🚨 SOS — Homie Familia' : type === 'help' ? '⚠️ Homie Familia' : 'Homie Familia',
     body: message,
     tag: urgent ? `sos-${ts}` : `${type}-${userId ?? 0}`,
     urgent,
@@ -285,7 +278,12 @@ app.delete('/api/places/:id', requireAuth, handle((req) => {
 // ---------- ajustes de familia ----------
 app.patch('/api/family', requireAuth, handle((req) => {
   const familyId = needFamily(req.user)
-  const { speedLimit, name } = req.body || {}
+  const { speedLimit, name, stopAlertMinutes } = req.body || {}
+  if (stopAlertMinutes !== undefined) {
+    const v = Number(stopAlertMinutes)
+    if (!Number.isFinite(v) || v < 0 || v > 240) fail(400, 'Tiempo de aviso inválido')
+    db.prepare('UPDATE families SET stop_alert_minutes = ? WHERE id = ?').run(Math.round(v), familyId)
+  }
   if (speedLimit !== undefined) {
     const v = Number(speedLimit)
     if (!Number.isFinite(v) || v < 0 || v > 250) fail(400, 'Límite de velocidad inválido')
@@ -305,6 +303,27 @@ app.post('/api/push/test', requireAuth, async (req, res) => {
   const sent = await pushToUsers([req.user.id], { title: 'Homie Familia', body: '✅ Las notificaciones funcionan en este dispositivo', tag: 'test', url: '/' })
   res.json({ sent })
 })
+
+// ---------- línea de tiempo ----------
+app.get('/api/timeline/:userId', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND family_id = ?').get(Number(req.params.userId), familyId)
+  if (!target) fail(404, 'Miembro no encontrado')
+  if (!target.sharing && target.id !== req.user.id) return { items: [], points: [], paused: true }
+  const to = Number(req.query.to) || now()
+  const from = Math.max(Number(req.query.from) || to - 24 * 3600_000, now() - RETENTION_DAYS * 86400_000)
+  if (to - from > 2 * 86400_000) fail(400, 'Máximo 2 días por consulta')
+  return buildTimeline(target.id, familyId, from, to)
+}))
+
+// ---------- "Tengo un problema" (no es emergencia) ----------
+app.post('/api/help', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  if (req.body?.lat != null) saveLocation(req.user, req.body, 'web')
+  const detail = String(req.body?.message || '').trim().slice(0, 140)
+  addEvent(familyId, req.user.id, 'help', `⚠️ ${req.user.name} tiene un problema${detail ? `: ${detail}` : ''}. Toca para ver dónde está.`)
+  return { ok: true }
+}))
 
 // ---------- "Estoy bien" ----------
 app.post('/api/checkin', requireAuth, handle((req) => {
@@ -348,6 +367,24 @@ if (fs.existsSync(dist)) {
   app.use(express.static(dist))
   app.get(/^\/(?!api|socket\.io).*/, (_req, res) => res.sendFile(path.join(dist, 'index.html')))
 }
+
+// Vigilante de paradas: avisa si alguien venía en camino y lleva N min sin moverse fuera de un lugar conocido
+// (tráfico, descompostura, sin batería o sin señal). Un solo aviso por cada parada.
+function checkStops() {
+  const families = db.prepare('SELECT id, stop_alert_minutes AS mins FROM families WHERE stop_alert_minutes > 0').all()
+  for (const f of families) {
+    for (const u of db.prepare('SELECT * FROM users WHERE family_id = ? AND sharing = 1').all(f.id)) {
+      const st = currentStatus(u.id, f.id)
+      if (!st || st.kind !== 'stopped') continue
+      const minutes = Math.floor((now() - st.since) / 60_000)
+      if (minutes < f.mins || minutes > f.mins + 60) continue // ventana: no avisar de paradas viejas
+      if (st.traveledBeforeM < 1000 || u.stop_alert_for === st.since) continue
+      db.prepare('UPDATE users SET stop_alert_for = ? WHERE id = ?').run(st.since, u.id)
+      addEvent(f.id, u.id, 'stopped', `🚦 ${u.name} lleva ${minutes} min sin moverse fuera de un lugar conocido (tráfico, una parada o sin señal). Toca para ver dónde.`)
+    }
+  }
+}
+setInterval(() => { try { checkStops() } catch (e) { console.error('checkStops', e) } }, 60_000).unref()
 
 // Limpieza diaria del historial antiguo.
 const prune = () => db.prepare('DELETE FROM locations WHERE ts < ?').run(now() - RETENTION_DAYS * 86400_000)

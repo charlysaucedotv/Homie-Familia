@@ -102,6 +102,8 @@ function addColumn(table, column, definition) {
 addColumn('families', 'speed_limit', 'INTEGER NOT NULL DEFAULT 120') // km/h; 0 = sin aviso
 addColumn('users', 'low_battery_alerted', 'INTEGER NOT NULL DEFAULT 0')
 addColumn('users', 'last_speed_alert', 'INTEGER NOT NULL DEFAULT 0')
+addColumn('families', 'stop_alert_minutes', 'INTEGER NOT NULL DEFAULT 30') // 0 = sin aviso
+addColumn('users', 'stop_alert_for', 'INTEGER NOT NULL DEFAULT 0') // ts de la parada ya avisada
 
 export function getSetting(key) {
   return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value ?? null
