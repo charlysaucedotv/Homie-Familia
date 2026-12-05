@@ -112,8 +112,12 @@ function Home({ me, setMe, state, setState, logout }: {
 
       <header className="topbar">
         <strong>🏠 {state.family.name}</strong>
-        <span className={`status ${me.sharing ? (geoError ? 'warn' : 'on') : 'off'}`} title={geoError ?? ''}>
-          {me.sharing ? (geoError ? '⚠️ GPS' : '● Compartiendo') : '⏸ Pausado'}
+        <span className={`status ${me.sharing ? (geoError ? 'warn' : 'on') : 'off'}`} title={geoError ?? ''}
+          onClick={() => geoError && alert(`No se pudo obtener tu ubicación (${geoError}).\n\n` +
+            'En iPhone: abre esta página en Safari y, cuando lo pida, toca "Permitir". Si no lo pide: ' +
+            'Configuración → Privacidad y seguridad → Localización → Sitios web de Safari → "Al usarse la app" y activa "Ubicación exacta".\n\n' +
+            'En Android (Chrome): toca el candado junto a la dirección → Permisos → Ubicación → Permitir.')}>
+          {me.sharing ? (geoError ? '⚠️ GPS (toca)' : '● Compartiendo') : '⏸ Pausado'}
         </span>
         <button className="sos" onClick={sos}>SOS</button>
       </header>

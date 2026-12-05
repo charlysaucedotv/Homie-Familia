@@ -139,10 +139,34 @@ export function SettingsPanel({ state, me, onMe, onState, onLeft, onLogout }: {
         </ul>
         <p className="muted small">OwnTracks también mostrará a tu familia dentro de su propio mapa.</p>
       </section>
+      <PasswordSection username={me.username} />
       <section className="row">
         <button onClick={() => confirm('¿Salir de esta familia?') && api('/family/leave', { body: {} }).then(onLeft)}>🚪 Salir de la familia</button>
         <button onClick={onLogout}>Cerrar sesión</button>
       </section>
     </div>
+  )
+}
+
+function PasswordSection({ username }: { username: string }) {
+  const [password, setPassword] = useState('')
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const save = async () => {
+    try {
+      await api('/me/password', { body: { password } })
+      setPassword('')
+      setMsg({ ok: true, text: '✅ Contraseña cambiada. Úsala también en OwnTracks.' })
+    } catch (e) { setMsg({ ok: false, text: (e as Error).message }) }
+  }
+  return (
+    <section>
+      <h3>🔑 Mi cuenta</h3>
+      <p className="small">Usuario: <code>{username}</code></p>
+      <div className="row">
+        <input type="text" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Nueva contraseña (mín. 8)" autoComplete="off" autoCapitalize="none" />
+        <button onClick={save} disabled={password.length < 8}>Cambiar</button>
+      </div>
+      {msg && <p className={msg.ok ? 'small' : 'error'}>{msg.text}</p>}
+    </section>
   )
 }
