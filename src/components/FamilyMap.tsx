@@ -101,7 +101,12 @@ export function FamilyMap({ members, places, selectedId, flyTarget, history, dra
           </Marker>
         )
       })}
-      {selected?.location?.acc && (
+      {/* Viaje vigilado: línea punteada hasta el destino */}
+      {located.filter((m) => m.journey).map((m) => (
+        <Polyline key={`j${m.id}`} positions={[[m.location!.lat, m.location!.lon], [m.journey!.destLat, m.journey!.destLon]]}
+          pathOptions={{ color: m.color, dashArray: '6 8', weight: 3, opacity: 0.8 }} />
+      ))}
+      {!!selected?.location?.acc && (
         <Circle center={[selected.location.lat, selected.location.lon]} radius={selected.location.acc}
           pathOptions={{ color: selected.color, weight: 1, fillOpacity: 0.08 }} />
       )}

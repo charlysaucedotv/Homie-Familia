@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
 import { api, getToken, setToken } from './api'
-import type { FamilyEvent, FamilyState, Member, Place, User } from './types'
+import type { FamilyEvent, FamilyState, Member, Place, Schedule, User } from './types'
 import { AuthScreen } from './components/AuthScreen'
 import { FamilySetup } from './components/FamilySetup'
 import { FamilyMap } from './components/FamilyMap'
 import { AlertsPanel, MembersPanel, PlacesPanel, SettingsPanel } from './components/Panels'
 import { MemberDetail } from './components/MemberDetail'
+import { JourneyCard, ShareCard } from './components/SafetyTools'
 import { useLocationSharing } from './useLocationSharing'
 
 type Tab = 'family' | 'places' | 'alerts' | 'settings'
@@ -59,6 +60,7 @@ function Home({ me, setMe, state, setState, logout }: {
   const [toast, setToast] = useState<FamilyEvent | null>(null)
   const [panelOpen, setPanelOpen] = useState(true)
   const [unread, setUnread] = useState(0)
+  const [tool, setTool] = useState<'journey' | 'share' | null>(null)
   const socketRef = useRef<Socket | null>(null)
   const tabRef = useRef<Tab>(tab)
   useEffect(() => { tabRef.current = tab }, [tab])
@@ -74,6 +76,7 @@ function Home({ me, setMe, state, setState, logout }: {
     socket.on('member-removed', ({ id }: { id: number }) => setState((s) => s && ({ ...s, members: s.members.filter((m) => m.id !== id) })))
     socket.on('places', (places: Place[]) => setState((s) => s && ({ ...s, places })))
     socket.on('family', (family: FamilyState['family']) => setState((s) => s && ({ ...s, family })))
+    socket.on('schedules', (schedules: Schedule[]) => setState((s) => s && ({ ...s, schedules })))
     socket.on('event', (e: FamilyEvent) => {
       setState((s) => s && ({ ...s, events: [e, ...s.events].slice(0, 50) }))
       if (e.userId !== me.id || e.type === 'sos') { setToast(e); notify(e); if (tabRef.current !== 'alerts') setUnread((n) => n + 1) }
@@ -95,6 +98,7 @@ function Home({ me, setMe, state, setState, logout }: {
 
   const closeMember = () => { setSelectedId(null); setHistory([]) }
   const selectedMember = state.members.find((m) => m.id === selectedId) ?? null
+  const meMember = state.members.find((m) => m.id === me.id)
 
   // Al abrir desde una notificación (/?member=ID) enfoca a esa persona.
   const openedFromLink = useRef(false)
@@ -166,7 +170,7 @@ function Home({ me, setMe, state, setState, logout }: {
         </nav>
         <div className="panel-body">
           {tab === 'family' && (selectedMember ? (
-            <MemberDetail member={selectedMember} onBack={closeMember}
+            <MemberDetail member={selectedMember} onBack={closeMember} places={state.places} schedules={state.schedules ?? []}
               onFly={(lat, lon) => { setFlyTarget([lat, lon]); if (window.innerWidth < 700) setPanelOpen(false) }}
               onFit={(pts) => { setFitTarget(pts); if (window.innerWidth < 700) setPanelOpen(false) }}
               onRoute={setHistory}
@@ -177,6 +181,14 @@ function Home({ me, setMe, state, setState, logout }: {
                 <button className="checkin" onClick={checkin}>✅ Estoy bien</button>
                 <button className="help" onClick={help}>⚠️ Tengo un problema</button>
               </div>
+              {meMember?.journey ? null : (
+                <div className="row quick-actions">
+                  <button className={tool === 'journey' ? 'active' : ''} onClick={() => setTool(tool === 'journey' ? null : 'journey')}>🚌 Voy a…</button>
+                  <button className={tool === 'share' ? 'active' : ''} onClick={() => setTool(tool === 'share' ? null : 'share')}>🔗 Compartir enlace</button>
+                </div>
+              )}
+              {(meMember?.journey || tool === 'journey') && <JourneyCard me={meMember} state={state} coords={position?.coords} onClose={() => setTool(null)} />}
+              {tool === 'share' && <ShareCard me={meMember} coords={position?.coords} onClose={() => setTool(null)} />}
               <MembersPanel state={state} me={me} selectedId={selectedId} onSelect={selectMember} />
               <p className="muted small hint-text">Toca a alguien para ver su día, sus trayectos y cómo llegar.</p>
             </>

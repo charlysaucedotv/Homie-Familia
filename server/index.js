@@ -3,9 +3,11 @@ import express from 'express'
 import http from 'node:http'
 import path from 'node:path'
 import fs from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { Server } from 'socket.io'
 import { db } from './db.js'
 import { buildTimeline, currentStatus, distanceMeters } from './timeline.js'
+import { validTz, localClock, hm, ago, parseTime, activeJourney, journeyView } from './safety.js'
 import { vapidPublicKey, saveSubscription, removeSubscription, pushToUsers } from './push.js'
 import {
   hashPassword, verifyPassword, createSession, deleteSession,
@@ -34,7 +36,8 @@ function lastLocation(userId) {
 function memberView(u) {
   const places = db.prepare('SELECT place_id FROM presence WHERE user_id = ?').all(u.id).map((r) => r.place_id)
   const status = u.sharing && u.family_id ? currentStatus(u.id, u.family_id) : null
-  return { ...publicUser(u), location: u.sharing ? lastLocation(u.id) : null, inPlaces: places, status }
+  const journey = u.sharing ? journeyView(activeJourney(u.id)) : null
+  return { ...publicUser(u), location: u.sharing ? lastLocation(u.id) : null, inPlaces: places, status, journey }
 }
 
 function familyState(familyId) {
@@ -42,8 +45,16 @@ function familyState(familyId) {
   const members = db.prepare('SELECT * FROM users WHERE family_id = ? ORDER BY name').all(familyId).map(memberView)
   const places = db.prepare('SELECT id, name, lat, lon, radius FROM places WHERE family_id = ? ORDER BY name').all(familyId)
   const events = db.prepare('SELECT id, user_id AS userId, type, place_id AS placeId, message, ts FROM events WHERE family_id = ? ORDER BY ts DESC LIMIT 50').all(familyId)
-  return { family, members, places, events }
+  return { family, members, places, events, schedules: familySchedules(familyId) }
 }
+
+function familySchedules(familyId) {
+  return db.prepare('SELECT id, user_id AS userId, place_id AS placeId, time, days, created_by AS createdBy FROM schedules WHERE family_id = ? ORDER BY time')
+    .all(familyId).map((s) => ({ ...s, days: s.days.split(',').filter(Boolean).map(Number) }))
+}
+
+// Avisos que se quedan en pantalla hasta que alguien los toca.
+const URGENT = new Set(['sos', 'help', 'late', 'overdue'])
 
 function addEvent(familyId, userId, type, message, placeId = null) {
   const ts = now()
@@ -53,9 +64,9 @@ function addEvent(familyId, userId, type, message, placeId = null) {
   io.to(room(familyId)).emit('event', event)
   // Notificación push a los demás miembros (al autor no le avisamos de lo que él mismo hizo).
   const recipients = db.prepare('SELECT id FROM users WHERE family_id = ? AND id IS NOT ?').all(familyId, userId).map((r) => r.id)
-  const urgent = type === 'sos' || type === 'help'
+  const urgent = URGENT.has(type)
   pushToUsers(recipients, {
-    title: type === 'sos' ? '🚨 SOS — Homie Familia' : type === 'help' ? '⚠️ Homie Familia' : 'Homie Familia',
+    title: type === 'sos' ? '🚨 SOS — Homie Familia' : type === 'help' ? '⚠️ Homie Familia' : urgent ? '⏰ Homie Familia' : 'Homie Familia',
     body: message,
     tag: urgent ? `sos-${ts}` : `${type}-${userId ?? 0}`,
     urgent,
@@ -70,7 +81,7 @@ const broadcastMember = (userId) => {
 }
 
 // Geocercas: entrada si d <= radio, salida si d > radio + margen (evita rebotes por imprecisión del GPS).
-function checkGeofences(user, lat, lon, acc) {
+function checkGeofences(user, lat, lon, acc, silentPlaceId = null) {
   if (!user.family_id || (acc != null && acc > 250)) return
   const places = db.prepare('SELECT * FROM places WHERE family_id = ?').all(user.family_id)
   const inside = new Set(db.prepare('SELECT place_id FROM presence WHERE user_id = ?').all(user.id).map((r) => r.place_id))
@@ -78,7 +89,8 @@ function checkGeofences(user, lat, lon, acc) {
     const d = distanceMeters(lat, lon, p.lat, p.lon)
     if (!inside.has(p.id) && d <= p.radius) {
       db.prepare('INSERT OR IGNORE INTO presence (user_id, place_id, since) VALUES (?, ?, ?)').run(user.id, p.id, now())
-      addEvent(user.family_id, user.id, 'arrive', `${user.name} llegó a ${p.name}`, p.id)
+      // Si acaba de terminar un viaje vigilado a este lugar ya se avisó con "llegó bien".
+      if (p.id !== silentPlaceId) addEvent(user.family_id, user.id, 'arrive', `${user.name} llegó a ${p.name}`, p.id)
     } else if (inside.has(p.id) && d > p.radius + 30) {
       db.prepare('DELETE FROM presence WHERE user_id = ? AND place_id = ?').run(user.id, p.id)
       addEvent(user.family_id, user.id, 'leave', `${user.name} salió de ${p.name}`, p.id)
@@ -97,11 +109,22 @@ function saveLocation(staleUser, body, source) {
   db.prepare('INSERT INTO locations (user_id, lat, lon, acc, speed, battery, source, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     .run(user.id, lat, lon, num(body.acc), num(body.speed), num(body.battery), source, ts)
   if (user.sharing) {
-    checkGeofences(user, lat, lon, num(body.acc))
+    const arrivedAt = checkJourneyArrival(user, lat, lon, num(body.acc))
+    checkGeofences(user, lat, lon, num(body.acc), arrivedAt)
     checkBattery(user, num(body.battery))
     checkSpeed(user, num(body.speed), num(body.acc))
     broadcastMember(user.id)
   }
+}
+
+// Viaje vigilado: si llegó al destino lo cierra y avisa. Devuelve el lugar al que llegó (o null).
+function checkJourneyArrival(user, lat, lon, acc) {
+  if (!user.family_id || (acc != null && acc > 250)) return null
+  const j = activeJourney(user.id)
+  if (!j || distanceMeters(lat, lon, j.dest_lat, j.dest_lon) > j.dest_radius) return null
+  db.prepare("UPDATE journeys SET status = 'arrived', ended_at = ? WHERE id = ?").run(now(), j.id)
+  addEvent(user.family_id, user.id, 'journey-done', `✅ ${user.name} llegó bien a ${j.dest_name}`, j.place_id)
+  return j.place_id ?? -1
 }
 
 // Batería baja: avisa una vez al bajar de 15 % y se rearma al pasar de 30 %.
@@ -342,6 +365,112 @@ app.post('/api/sos', requireAuth, handle((req) => {
   return { ok: true }
 }))
 
+// ---------- avisos con horario ----------
+// "Avísame si Yoanni no está en la Escuela a las 8:00 (lunes a viernes)".
+app.post('/api/schedules', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const { userId, placeId, time, days, tz } = req.body || {}
+  const target = db.prepare('SELECT id FROM users WHERE id = ? AND family_id = ?').get(Number(userId), familyId)
+  const place = db.prepare('SELECT id FROM places WHERE id = ? AND family_id = ?').get(Number(placeId), familyId)
+  if (!target || !place) fail(400, 'Elige a la persona y el lugar')
+  const mins = parseTime(time)
+  if (mins == null) fail(400, 'Hora inválida')
+  const dayList = [...new Set((Array.isArray(days) ? days : []).map(Number).filter((d) => d >= 0 && d <= 6))].sort()
+  if (!dayList.length) fail(400, 'Elige al menos un día')
+  if (db.prepare('SELECT COUNT(*) AS c FROM schedules WHERE family_id = ?').get(familyId).c >= 100) fail(400, 'Demasiados avisos')
+  const hhmm = `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
+  db.prepare('INSERT INTO schedules (family_id, user_id, place_id, time, days, tz, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(familyId, target.id, place.id, hhmm, dayList.join(','), validTz(tz), req.user.id, now())
+  const schedules = familySchedules(familyId)
+  io.to(room(familyId)).emit('schedules', schedules)
+  return { schedules }
+}))
+
+app.delete('/api/schedules/:id', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  db.prepare('DELETE FROM schedules WHERE id = ? AND family_id = ?').run(Number(req.params.id), familyId)
+  const schedules = familySchedules(familyId)
+  io.to(room(familyId)).emit('schedules', schedules)
+  return { schedules }
+}))
+
+// ---------- viaje vigilado ----------
+app.post('/api/journeys', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const { placeId, minutes, tz } = req.body || {}
+  const place = db.prepare('SELECT * FROM places WHERE id = ? AND family_id = ?').get(Number(placeId), familyId)
+  if (!place) fail(400, 'Elige a dónde vas')
+  const mins = Number(minutes)
+  if (!Number.isFinite(mins) || mins < 1 || mins > 600) fail(400, 'Tiempo inválido')
+  if (req.body?.lat != null) saveLocation(req.user, req.body, 'web')
+  const zone = validTz(tz)
+  db.prepare("UPDATE journeys SET status = 'cancelled', ended_at = ? WHERE user_id = ? AND status = 'active'").run(now(), req.user.id)
+  const eta = now() + Math.round(mins) * 60_000
+  db.prepare('INSERT INTO journeys (user_id, family_id, place_id, dest_name, dest_lat, dest_lon, dest_radius, tz, start_ts, eta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(req.user.id, familyId, place.id, place.name, place.lat, place.lon, Math.max(place.radius, 100), zone, now(), eta)
+  addEvent(familyId, req.user.id, 'journey', `🚌 ${req.user.name} va a ${place.name}. Llega como a las ${hm(eta, zone)}; si no llega, Homie les avisa.`, place.id)
+  broadcastMember(req.user.id)
+  return { ok: true }
+}))
+
+app.post('/api/journeys/current/:action', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const j = activeJourney(req.user.id)
+  if (!j) fail(404, 'No tienes un viaje activo')
+  const { action } = req.params
+  if (action === 'extend') {
+    const mins = Math.min(Math.max(Number(req.body?.minutes) || 15, 5), 180)
+    const eta = Math.max(j.eta, now()) + mins * 60_000
+    db.prepare('UPDATE journeys SET eta = ?, overdue_alerted = 0 WHERE id = ?').run(eta, j.id)
+    addEvent(familyId, req.user.id, 'journey', `🕒 ${req.user.name} necesita ${mins} min más; ahora llega a ${j.dest_name} como a las ${hm(eta, j.tz)}`, j.place_id)
+  } else if (action === 'arrived') {
+    db.prepare("UPDATE journeys SET status = 'arrived', ended_at = ? WHERE id = ?").run(now(), j.id)
+    addEvent(familyId, req.user.id, 'journey-done', `✅ ${req.user.name} llegó bien a ${j.dest_name}`, j.place_id)
+  } else if (action === 'cancel') {
+    db.prepare("UPDATE journeys SET status = 'cancelled', ended_at = ? WHERE id = ?").run(now(), j.id)
+    addEvent(familyId, req.user.id, 'journey-done', `${req.user.name} canceló su viaje a ${j.dest_name}`, j.place_id)
+  } else fail(400, 'Acción no válida')
+  broadcastMember(req.user.id)
+  return { ok: true }
+}))
+
+// ---------- enlace temporal para alguien que no está en Homie ----------
+const shareView = (l) => ({ token: l.token, expiresAt: l.expires_at, createdAt: l.created_at })
+
+app.get('/api/share', requireAuth, handle((req) =>
+  db.prepare('SELECT * FROM share_links WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC').all(req.user.id, now()).map(shareView)))
+
+app.post('/api/share', requireAuth, handle((req) => {
+  const minutes = Number(req.body?.minutes)
+  if (!Number.isFinite(minutes) || minutes < 5 || minutes > 24 * 60) fail(400, 'Duración inválida')
+  if (req.body?.lat != null) saveLocation(req.user, req.body, 'web')
+  const token = randomBytes(18).toString('base64url')
+  db.prepare('INSERT INTO share_links (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+    .run(token, req.user.id, now() + Math.round(minutes) * 60_000, now())
+  return shareView(db.prepare('SELECT * FROM share_links WHERE token = ?').get(token))
+}))
+
+app.delete('/api/share/:token', requireAuth, handle((req) => {
+  db.prepare('DELETE FROM share_links WHERE token = ? AND user_id = ?').run(String(req.params.token), req.user.id)
+  return { ok: true }
+}))
+
+// Público (sin cuenta): sólo nombre, color, última ubicación, batería y viaje en curso. Nada de la familia.
+app.get('/api/public/share/:token', handle((req, res) => {
+  res.set('Cache-Control', 'no-store')
+  const link = db.prepare('SELECT * FROM share_links WHERE token = ?').get(String(req.params.token))
+  if (!link || link.expires_at <= now()) fail(410, 'Este enlace ya expiró o ya no se comparte.')
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(link.user_id)
+  if (!u) fail(410, 'Este enlace ya expiró o ya no se comparte.')
+  const loc = u.sharing ? lastLocation(u.id) : null
+  const j = u.sharing ? journeyView(activeJourney(u.id)) : null
+  return {
+    name: u.name, color: u.color, sharing: !!u.sharing, expiresAt: link.expires_at,
+    location: loc && { lat: loc.lat, lon: loc.lon, acc: loc.acc, battery: loc.battery, ts: loc.ts },
+    journey: j && { destName: j.destName, destLat: j.destLat, destLon: j.destLon, eta: j.eta, liveEta: j.liveEta, remainingM: j.remainingM },
+  }
+}))
+
 app.use('/api', (_req, res) => res.status(404).json({ error: 'No encontrado' }))
 
 // ---------- tiempo real ----------
@@ -384,7 +513,52 @@ function checkStops() {
     }
   }
 }
-setInterval(() => { try { checkStops() } catch (e) { console.error('checkStops', e) } }, 60_000).unref()
+// Avisos con horario: a la hora indicada, si la persona no está en el lugar, avisa a la familia (una vez al día).
+function checkSchedules() {
+  for (const s of db.prepare('SELECT s.*, u.name, u.sharing, p.name AS place_name FROM schedules s JOIN users u ON u.id = s.user_id JOIN places p ON p.id = s.place_id').all()) {
+    const clock = localClock(s.tz)
+    const at = parseTime(s.time)
+    if (s.last_date === clock.date || clock.minutes < at) continue
+    db.prepare('UPDATE schedules SET last_date = ? WHERE id = ?').run(clock.date, s.id)
+    // Sólo en los días elegidos, y no avisamos tarde (p. ej. si el servidor estuvo apagado o el aviso se creó después de la hora).
+    if (!s.days.split(',').map(Number).includes(clock.weekday) || clock.minutes - at > 30) continue
+    const inPlace = db.prepare('SELECT 1 FROM presence WHERE user_id = ? AND place_id = ?').get(s.user_id, s.place_id)
+    if (inPlace && s.sharing) continue
+    const loc = lastLocation(s.user_id)
+    const extra = !s.sharing ? ' Su ubicación está en pausa.'
+      : !loc ? ' Aún no tiene ubicación.'
+      : now() - loc.ts > 15 * 60_000 ? ` Su última ubicación es de hace ${ago(loc.ts)}.` : ''
+    addEvent(s.family_id, s.user_id, 'late', `⏰ ${s.name} no está en ${s.place_name} y ya son las ${s.time}.${extra} Toca para ver dónde está.`, s.place_id)
+  }
+}
+
+// Viajes vigilados: si se pasó la hora de llegada (+5 min de tolerancia), avisa a la familia y a quien viaja.
+function checkJourneys() {
+  for (const j of db.prepare("SELECT j.*, u.name FROM journeys j JOIN users u ON u.id = j.user_id WHERE j.status = 'active'").all()) {
+    if (now() - j.start_ts > 12 * 3600_000) { // olvidado: se cierra solo
+      db.prepare("UPDATE journeys SET status = 'cancelled', ended_at = ? WHERE id = ?").run(now(), j.id)
+      broadcastMember(j.user_id)
+      continue
+    }
+    if (j.overdue_alerted || now() < j.eta + 5 * 60_000) continue
+    db.prepare('UPDATE journeys SET overdue_alerted = 1 WHERE id = ?').run(j.id)
+    const v = journeyView(j)
+    const far = v.remainingM != null ? `; está a ${v.remainingM >= 1000 ? `${(v.remainingM / 1000).toFixed(1)} km` : `${v.remainingM} m`}` : ''
+    addEvent(j.family_id, j.user_id, 'overdue', `⏰ ${j.name} no ha llegado a ${j.dest_name} (debía llegar a las ${hm(j.eta, j.tz)})${far}. Toca para ver dónde está.`, j.place_id)
+    pushToUsers([j.user_id], {
+      title: '⏰ ¿Llegaste bien?',
+      body: `Tu familia recibió aviso de que no has llegado a ${j.dest_name}. Abre Homie para confirmar o pedir más tiempo.`,
+      tag: `journey-${j.id}`, urgent: true, url: '/',
+    }, { urgent: true }).catch(() => {})
+    broadcastMember(j.user_id)
+  }
+}
+
+setInterval(() => {
+  for (const [name, fn] of [['checkStops', checkStops], ['checkSchedules', checkSchedules], ['checkJourneys', checkJourneys]]) {
+    try { fn() } catch (e) { console.error(name, e) }
+  }
+}, 60_000).unref()
 
 // Limpieza diaria del historial antiguo.
 const prune = () => db.prepare('DELETE FROM locations WHERE ts < ?').run(now() - RETENTION_DAYS * 86400_000)

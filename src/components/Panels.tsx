@@ -80,12 +80,12 @@ export function PlacesPanel({ state, draft, setDraft, pickingOnMap, setPickingOn
 }
 
 export function AlertsPanel({ state }: { state: FamilyState }) {
-  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅', help: '⚠️', stopped: '🚦' }
+  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅', help: '⚠️', stopped: '🚦', late: '⏰', overdue: '⏰', journey: '🚌', 'journey-done': '✅' }
   return (
     <ul className="list">
       {state.events.length === 0 && <li className="muted">Sin alertas por ahora.</li>}
       {state.events.map((e) => (
-        <li key={e.id} className={e.type === 'sos' || e.type === 'help' ? 'sos' : ''}>
+        <li key={e.id} className={['sos', 'help', 'late', 'overdue'].includes(e.type) ? 'sos' : ''}>
           <span className="event-icon">{icon[e.type] ?? '•'}</span>
           <div className="grow">{e.message}<div className="muted small">{new Date(e.ts).toLocaleString()}</div></div>
         </li>
