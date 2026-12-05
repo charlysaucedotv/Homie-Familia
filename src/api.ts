@@ -14,7 +14,7 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   })
   const data = await res.json().catch(() => ({}))
   if (res.status === 401 && path !== '/login') setToken(null)
-  if (!res.ok) throw new Error(data.error || `Error ${res.status}`)
+  if (!res.ok) throw Object.assign(new Error(data.error || `Error ${res.status}`), { data, status: res.status })
   return data as T
 }
 

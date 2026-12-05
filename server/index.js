@@ -5,20 +5,28 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { Server } from 'socket.io'
-import { db } from './db.js'
+import { db, DATA_DIR } from './db.js'
 import { buildTimeline, currentStatus, distanceMeters } from './timeline.js'
 import { validTz, localClock, hm, ago, parseTime, activeJourney, journeyView } from './safety.js'
 import { vapidPublicKey, saveSubscription, removeSubscription, pushToUsers } from './push.js'
 import {
-  hashPassword, verifyPassword, createSession, deleteSession,
+  hashPassword, verifyPassword, createSession, deleteSession, deleteOtherSessions, pruneSessions,
   requireAuth, userFromToken, userFromBasicAuth, inviteCode,
 } from './auth.js'
+import {
+  sha256, hit, clearHits, limitByIp, securityHeaders,
+  verifyTotp, newTotpSecret, otpauthUrl, newBackupCodes, normalizeBackup,
+} from './security.js'
+import { mailEnabled, sendMail } from './mail.js'
 
 const PORT = Number(process.env.PORT || 3001)
 const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 30)
 const COLORS = ['#e8590c', '#1c7ed6', '#2f9e44', '#ae3ec9', '#f59f00', '#0ca678', '#e64980', '#5f3dc4']
 
 const app = express()
+app.set('trust proxy', 1) // detrás del proxy de Railway/Caddy: IP real del cliente para el límite de intentos
+app.disable('x-powered-by')
+app.use(securityHeaders)
 app.use(express.json({ limit: '100kb' }))
 const server = http.createServer(app)
 const io = new Server(server)
@@ -28,6 +36,14 @@ const now = () => Date.now()
 const room = (familyId) => `family:${familyId}`
 
 const publicUser = (u) => ({ id: u.id, name: u.name, username: u.username, color: u.color, familyId: u.family_id, sharing: !!u.sharing })
+// Lo que sólo ve la propia persona (nunca se manda a la familia).
+const meView = (u) => ({
+  ...publicUser(u), email: u.email ?? null, twoFactor: !!u.totp_enabled, hasDeviceKey: !!u.device_key_hash,
+  backupCodesLeft: JSON.parse(u.backup_codes || '[]').length, mailEnabled: mailEnabled(),
+  termsAccepted: !!u.terms_accepted_at,
+})
+const userRoom = (userId) => `user:${userId}`
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
 function lastLocation(userId) {
   return db.prepare('SELECT lat, lon, acc, speed, battery, source, ts FROM locations WHERE user_id = ? ORDER BY ts DESC LIMIT 1').get(userId) ?? null
@@ -41,7 +57,7 @@ function memberView(u) {
 }
 
 function familyState(familyId) {
-  const family = db.prepare('SELECT id, name, invite_code AS inviteCode, speed_limit AS speedLimit, stop_alert_minutes AS stopAlertMinutes FROM families WHERE id = ?').get(familyId)
+  const family = db.prepare('SELECT id, name, invite_code AS inviteCode, speed_limit AS speedLimit, stop_alert_minutes AS stopAlertMinutes, owner_id AS ownerId FROM families WHERE id = ?').get(familyId)
   const members = db.prepare('SELECT * FROM users WHERE family_id = ? ORDER BY name').all(familyId).map(memberView)
   const places = db.prepare('SELECT id, name, lat, lon, radius FROM places WHERE family_id = ? ORDER BY name').all(familyId)
   const events = db.prepare('SELECT id, user_id AS userId, type, place_id AS placeId, message, ts FROM events WHERE family_id = ? ORDER BY ts DESC LIMIT 50').all(familyId)
@@ -149,12 +165,12 @@ function checkSpeed(user, speedMs, acc) {
   addEvent(user.family_id, user.id, 'speed', `🚗 ${user.name} va a ${kmh} km/h (límite ${limit})`)
 }
 
-const handle = (fn) => (req, res) => {
+const handle = (fn) => async (req, res) => {
   try {
-    const result = fn(req, res)
+    const result = await fn(req, res)
     if (result !== undefined && !res.headersSent) res.json(result)
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'Error interno' })
+    if (!res.headersSent) res.status(err.status || 500).json({ error: err.status ? err.message : 'Error interno', ...(err.extra || {}) })
     if (!err.status) console.error(err)
   }
 }
@@ -162,77 +178,268 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 const needFamily = (user) => user.family_id || fail(400, 'Primero crea o únete a una familia')
 
 // ---------- autenticación ----------
-app.post('/api/register', handle((req) => {
-  const { name, username, password } = req.body || {}
+const checkPassword = (password) => {
+  if (typeof password !== 'string' || password.length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres')
+  if (password.length > 200) fail(400, 'Contraseña demasiado larga')
+}
+const cleanEmail = (email) => {
+  const e = String(email ?? '').trim().toLowerCase()
+  if (!e) return null
+  if (e.length > 120 || !EMAIL_RE.test(e)) fail(400, 'Correo inválido')
+  return e
+}
+
+app.post('/api/register', limitByIp('register', 10, 3600_000), handle((req) => {
+  const { name, username, password, email, acceptTerms } = req.body || {}
   if (!name?.trim() || !username?.trim() || !password) fail(400, 'Faltan datos')
+  if (acceptTerms !== true) fail(400, 'Debes aceptar los Términos y el Aviso de Privacidad')
   if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) fail(400, 'Usuario: 3-32 letras, números, . _ -')
-  if (password.length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres')
+  checkPassword(password)
+  const mail = cleanEmail(email)
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) fail(409, 'Ese usuario ya existe')
+  if (mail && db.prepare('SELECT 1 FROM users WHERE email = ?').get(mail)) fail(409, 'Ese correo ya está registrado')
   const count = db.prepare('SELECT COUNT(*) AS c FROM users').get().c
-  const { lastInsertRowid } = db.prepare('INSERT INTO users (name, username, pass_hash, color, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(name.trim().slice(0, 40), username, hashPassword(password), COLORS[count % COLORS.length], now())
+  const { lastInsertRowid } = db.prepare('INSERT INTO users (name, username, pass_hash, color, email, terms_accepted_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(name.trim().slice(0, 40), username, hashPassword(password), COLORS[count % COLORS.length], mail, now(), now())
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(lastInsertRowid)
-  return { token: createSession(user.id), user: publicUser(user) }
+  return { token: createSession(user.id), user: meView(user) }
 }))
 
-app.post('/api/login', handle((req) => {
-  const { username, password } = req.body || {}
+/** Código de dos pasos: TOTP de la app autenticadora o un código de respaldo (se gasta al usarlo). */
+function checkSecondFactor(user, code) {
+  if (verifyTotp(user.totp_secret, code)) return true
+  const n = normalizeBackup(code)
+  if (n.length !== 8) return false
+  const codes = JSON.parse(user.backup_codes || '[]')
+  const i = codes.indexOf(sha256(n))
+  if (i < 0) return false
+  codes.splice(i, 1)
+  db.prepare('UPDATE users SET backup_codes = ? WHERE id = ?').run(JSON.stringify(codes), user.id)
+  return true
+}
+
+app.post('/api/login', limitByIp('login', 30, 15 * 60_000), handle((req) => {
+  const { username, password, code } = req.body || {}
+  const key = `login-user:${String(username || '').toLowerCase()}`
+  if (!hit(key, 10, 15 * 60_000)) fail(429, 'Demasiados intentos con este usuario. Espera 15 minutos.')
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username || '')
-  if (!user || !verifyPassword(password || '', user.pass_hash)) fail(401, 'Usuario o contraseña incorrectos')
-  return { token: createSession(user.id), user: publicUser(user) }
+  if (!user || !verifyPassword(String(password || ''), user.pass_hash)) fail(401, 'Usuario o contraseña incorrectos')
+  if (user.totp_enabled) {
+    if (!code) throw Object.assign(new Error('Escribe el código de tu app de verificación'), { status: 401, extra: { need2fa: true } })
+    if (!checkSecondFactor(user, code)) throw Object.assign(new Error('Código incorrecto'), { status: 401, extra: { need2fa: true } })
+  }
+  clearHits(key)
+  return { token: createSession(user.id), user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(user.id)) }
 }))
 
 app.post('/api/logout', requireAuth, handle((req) => { deleteSession(req.token); return { ok: true } }))
-app.get('/api/me', requireAuth, handle((req) => ({ user: publicUser(req.user) })))
+app.get('/api/me', requireAuth, handle((req) => ({ user: meView(req.user) })))
 
 app.patch('/api/me', requireAuth, handle((req) => {
-  const { sharing, name } = req.body || {}
+  const { sharing, name, email } = req.body || {}
   if (typeof sharing === 'boolean') db.prepare('UPDATE users SET sharing = ? WHERE id = ?').run(sharing ? 1 : 0, req.user.id)
   if (typeof name === 'string' && name.trim()) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name.trim().slice(0, 40), req.user.id)
+  if (email !== undefined) {
+    const mail = cleanEmail(email)
+    if (mail && db.prepare('SELECT 1 FROM users WHERE email = ? AND id != ?').get(mail, req.user.id)) fail(409, 'Ese correo ya está registrado')
+    db.prepare('UPDATE users SET email = ? WHERE id = ?').run(mail, req.user.id)
+  }
   broadcastMember(req.user.id)
-  return { user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+  return { user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
 }))
 
+// Pide la contraseña actual: así nadie con el teléfono desbloqueado puede quedarse con la cuenta.
+const needCurrentPassword = (user, password) => {
+  if (!hit(`pw:${user.id}`, 10, 15 * 60_000)) fail(429, 'Demasiados intentos. Espera 15 minutos.')
+  if (!verifyPassword(String(password || ''), user.pass_hash)) fail(403, 'La contraseña actual no es correcta')
+}
+
 app.post('/api/me/password', requireAuth, handle((req) => {
-  const password = req.body?.password || ''
-  if (password.length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres')
-  db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?').run(hashPassword(password), req.user.id)
-  // Cierra las demás sesiones abiertas; la actual sigue activa.
-  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user.id, req.token)
+  needCurrentPassword(req.user, req.body?.current)
+  checkPassword(req.body?.password)
+  db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?').run(hashPassword(req.body.password), req.user.id)
+  deleteOtherSessions(req.user.id, req.token) // la sesión actual sigue activa
   return { ok: true }
 }))
 
+// Cuentas creadas antes de los términos: los aceptan al abrir la app.
+app.post('/api/me/accept-terms', requireAuth, handle((req) => {
+  db.prepare('UPDATE users SET terms_accepted_at = ? WHERE id = ?').run(now(), req.user.id)
+  return { user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+}))
+
+app.post('/api/me/logout-all', requireAuth, handle((req) => {
+  deleteOtherSessions(req.user.id, req.token)
+  io.in(userRoom(req.user.id)).disconnectSockets(true) // el teléfono actual se reconecta solo
+  return { ok: true }
+}))
+
+// Verificación en dos pasos
+app.post('/api/me/2fa/setup', requireAuth, handle((req) => {
+  if (req.user.totp_enabled) fail(400, 'Ya está activada')
+  const secret = newTotpSecret()
+  db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(secret, req.user.id)
+  return { secret, otpauth: otpauthUrl(secret, req.user.username) }
+}))
+
+app.post('/api/me/2fa/enable', requireAuth, handle((req) => {
+  if (req.user.totp_enabled) fail(400, 'Ya está activada')
+  if (!req.user.totp_secret || !verifyTotp(req.user.totp_secret, req.body?.code)) fail(400, 'Código incorrecto. Revisa que la hora del teléfono sea automática.')
+  const codes = newBackupCodes()
+  db.prepare('UPDATE users SET totp_enabled = 1, backup_codes = ? WHERE id = ?').run(JSON.stringify(codes.map((c) => sha256(normalizeBackup(c)))), req.user.id)
+  deleteOtherSessions(req.user.id, req.token)
+  return { backupCodes: codes, user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+}))
+
+app.post('/api/me/2fa/disable', requireAuth, handle((req) => {
+  needCurrentPassword(req.user, req.body?.password)
+  db.prepare("UPDATE users SET totp_enabled = 0, totp_secret = NULL, backup_codes = '[]' WHERE id = ?").run(req.user.id)
+  return { user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+}))
+
+// Clave para OwnTracks (necesaria si usas verificación en dos pasos). Se muestra una sola vez.
+app.post('/api/me/device-key', requireAuth, handle((req) => {
+  const key = randomBytes(12).toString('base64url')
+  db.prepare('UPDATE users SET device_key_hash = ? WHERE id = ?').run(sha256(key), req.user.id)
+  return { key, user: meView(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+}))
+
+// Descargar mis datos (derecho de acceso).
+app.get('/api/me/export', requireAuth, limitByIp('export', 10, 3600_000), handle((req, res) => {
+  const id = req.user.id
+  res.set('Content-Disposition', `attachment; filename="homie-mis-datos-${new Date().toISOString().slice(0, 10)}.json"`)
+  return {
+    exportedAt: new Date().toISOString(),
+    account: { name: req.user.name, username: req.user.username, email: req.user.email, createdAt: req.user.created_at, termsAcceptedAt: req.user.terms_accepted_at, sharing: !!req.user.sharing, twoFactor: !!req.user.totp_enabled },
+    family: req.user.family_id ? db.prepare('SELECT name, created_at AS createdAt FROM families WHERE id = ?').get(req.user.family_id) : null,
+    locations: db.prepare('SELECT lat, lon, acc, speed, battery, source, ts FROM locations WHERE user_id = ? ORDER BY ts').all(id),
+    events: db.prepare('SELECT type, message, ts FROM events WHERE user_id = ? ORDER BY ts').all(id),
+    placesCreated: db.prepare('SELECT name, lat, lon, radius, created_at AS createdAt FROM places WHERE created_by = ?').all(id),
+    journeys: db.prepare('SELECT dest_name AS destination, start_ts AS start, eta, status, ended_at AS endedAt FROM journeys WHERE user_id = ?').all(id),
+    schedulesAboutMe: db.prepare('SELECT time, days FROM schedules WHERE user_id = ?').all(id),
+    shareLinks: db.prepare('SELECT created_at AS createdAt, expires_at AS expiresAt FROM share_links WHERE user_id = ?').all(id),
+  }
+}))
+
+// Borrar mi cuenta y todos mis datos (ubicaciones, alertas, viajes, enlaces…).
+app.post('/api/me/delete', requireAuth, handle((req) => {
+  needCurrentPassword(req.user, req.body?.password)
+  if (req.user.family_id) removeFromFamily(req.user, req.user.family_id, `${req.user.name} borró su cuenta`)
+  db.prepare('DELETE FROM users WHERE id = ?').run(req.user.id) // borra en cascada sesiones, ubicaciones, etc.
+  io.in(userRoom(req.user.id)).disconnectSockets(true)
+  return { ok: true }
+}))
+
+// ---------- recuperar contraseña por correo ----------
+app.post('/api/password/forgot', limitByIp('forgot', 5, 3600_000), handle(async (req) => {
+  if (!mailEnabled()) fail(503, 'La recuperación por correo no está configurada en este servidor')
+  const q = String(req.body?.login || '').trim().toLowerCase()
+  const user = q && db.prepare('SELECT * FROM users WHERE username = ? OR email = ?').get(q, q)
+  // Siempre la misma respuesta: no revelamos si la cuenta o el correo existen.
+  if (user?.email && hit(`forgot-user:${user.id}`, 3, 3600_000)) {
+    const token = randomBytes(24).toString('base64url')
+    db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(user.id)
+    db.prepare('INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(sha256(token), user.id, now() + 30 * 60_000)
+    const link = `${process.env.APP_URL.replace(/\/$/, '')}/restablecer?token=${token}`
+    await sendMail(user.email, 'Restablecer tu contraseña de Homie Familia',
+      `Hola ${user.name}:\n\nPara crear una contraseña nueva abre este enlace (vale 30 minutos):\n${link}\n\nTu usuario es: ${user.username}\n\nSi tú no lo pediste, ignora este correo; tu contraseña no cambia.\n\n— Homie Familia`)
+      .catch((e) => console.error('sendMail', e.message))
+  }
+  return { ok: true }
+}))
+
+app.post('/api/password/reset', limitByIp('reset', 10, 3600_000), handle((req) => {
+  const row = db.prepare('SELECT * FROM password_resets WHERE token_hash = ?').get(sha256(String(req.body?.token || '')))
+  if (!row || row.expires_at < now()) fail(400, 'El enlace ya no es válido. Pide uno nuevo.')
+  checkPassword(req.body?.password)
+  db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?').run(hashPassword(req.body.password), row.user_id)
+  db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(row.user_id)
+  deleteOtherSessions(row.user_id) // cierra todas las sesiones
+  io.in(userRoom(row.user_id)).disconnectSockets(true)
+  const u = db.prepare('SELECT username, totp_enabled FROM users WHERE id = ?').get(row.user_id)
+  return { ok: true, username: u.username, need2fa: !!u.totp_enabled }
+}))
+
 // ---------- familia ----------
+/** Saca a alguien de su familia: limpia su presencia, avisos y viajes; pasa la administración o borra la familia vacía. */
+function removeFromFamily(user, familyId, message) {
+  db.prepare('UPDATE users SET family_id = NULL WHERE id = ?').run(user.id)
+  db.prepare('DELETE FROM presence WHERE user_id = ?').run(user.id)
+  db.prepare('DELETE FROM schedules WHERE user_id = ? AND family_id = ?').run(user.id, familyId)
+  db.prepare("UPDATE journeys SET status = 'cancelled', ended_at = ? WHERE user_id = ? AND status = 'active'").run(now(), user.id)
+  // Deja de recibir al instante la información de esa familia.
+  io.in(userRoom(user.id)).socketsLeave(room(familyId))
+  io.to(userRoom(user.id)).emit('removed')
+  const left = db.prepare('SELECT id FROM users WHERE family_id = ? ORDER BY created_at, id').all(familyId)
+  if (!left.length) { db.prepare('DELETE FROM families WHERE id = ?').run(familyId); return }
+  const fam = db.prepare('SELECT owner_id FROM families WHERE id = ?').get(familyId)
+  if (fam.owner_id === user.id || !left.some((u) => u.id === fam.owner_id)) db.prepare('UPDATE families SET owner_id = ? WHERE id = ?').run(left[0].id, familyId)
+  addEvent(familyId, null, 'leave-family', message)
+  io.to(room(familyId)).emit('member-removed', { id: user.id })
+  io.to(room(familyId)).emit('family', familyState(familyId).family)
+}
+
 app.post('/api/family', requireAuth, handle((req) => {
+  if (req.user.family_id) fail(400, 'Primero sal de tu familia actual')
   const name = (req.body?.name || '').trim() || 'Mi familia'
-  const { lastInsertRowid } = db.prepare('INSERT INTO families (name, invite_code, created_at) VALUES (?, ?, ?)').run(name.slice(0, 60), inviteCode(), now())
+  const { lastInsertRowid } = db.prepare('INSERT INTO families (name, invite_code, owner_id, created_at) VALUES (?, ?, ?, ?)').run(name.slice(0, 60), inviteCode(), req.user.id, now())
   db.prepare('UPDATE users SET family_id = ? WHERE id = ?').run(lastInsertRowid, req.user.id)
   db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
   return familyState(Number(lastInsertRowid))
 }))
 
-app.post('/api/family/join', requireAuth, handle((req) => {
+// Antes de unirse se muestra quiénes verán tu ubicación (consentimiento informado).
+app.get('/api/family/preview', requireAuth, limitByIp('preview', 20, 15 * 60_000), handle((req) => {
+  const family = db.prepare('SELECT * FROM families WHERE invite_code = ?').get(String(req.query.code || '').trim().toUpperCase())
+  if (!family) fail(404, 'Código de invitación no válido')
+  return { name: family.name, members: db.prepare('SELECT name FROM users WHERE family_id = ? ORDER BY name').all(family.id).map((u) => u.name) }
+}))
+
+app.post('/api/family/join', requireAuth, limitByIp('join', 20, 15 * 60_000), handle((req) => {
+  if (req.user.family_id) fail(400, 'Primero sal de tu familia actual')
   const code = String(req.body?.code || '').trim().toUpperCase()
   const family = db.prepare('SELECT * FROM families WHERE invite_code = ?').get(code)
   if (!family) fail(404, 'Código de invitación no válido')
   db.prepare('UPDATE users SET family_id = ? WHERE id = ?').run(family.id, req.user.id)
   db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
-  addEvent(family.id, req.user.id, 'join', `${req.user.name} se unió a la familia`)
+  if (!family.owner_id) db.prepare('UPDATE families SET owner_id = ? WHERE id = ?').run(req.user.id, family.id)
+  addEvent(family.id, req.user.id, 'join', `👋 ${req.user.name} se unió a la familia y ahora todos ven su ubicación (y ${req.user.name} la de ustedes)`)
   broadcastMember(req.user.id)
   return familyState(family.id)
 }))
 
 app.post('/api/family/leave', requireAuth, handle((req) => {
   const familyId = needFamily(req.user)
-  db.prepare('UPDATE users SET family_id = NULL WHERE id = ?').run(req.user.id)
-  db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
-  addEvent(familyId, null, 'leave-family', `${req.user.name} salió de la familia`)
-  io.to(room(familyId)).emit('member-removed', { id: req.user.id })
+  removeFromFamily(req.user, familyId, `${req.user.name} salió de la familia`)
   return { ok: true }
+}))
+
+// Sólo quien administra la familia puede sacar a alguien (p. ej. un ex o un teléfono perdido).
+app.post('/api/family/members/:id/remove', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const fam = db.prepare('SELECT owner_id FROM families WHERE id = ?').get(familyId)
+  if (fam.owner_id !== req.user.id) fail(403, 'Sólo quien administra la familia puede sacar a alguien')
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND family_id = ?').get(Number(req.params.id), familyId)
+  if (!target || target.id === req.user.id) fail(400, 'Miembro no válido')
+  removeFromFamily(target, familyId, `${req.user.name} sacó a ${target.name} de la familia`)
+  return familyState(familyId)
+}))
+
+app.post('/api/family/owner', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const fam = db.prepare('SELECT owner_id FROM families WHERE id = ?').get(familyId)
+  if (fam.owner_id !== req.user.id) fail(403, 'Sólo quien administra la familia puede pasar la administración')
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND family_id = ?').get(Number(req.body?.userId), familyId)
+  if (!target) fail(400, 'Miembro no válido')
+  db.prepare('UPDATE families SET owner_id = ? WHERE id = ?').run(target.id, familyId)
+  const state = familyState(familyId)
+  io.to(room(familyId)).emit('family', state.family)
+  return state
 }))
 
 app.post('/api/family/invite/regenerate', requireAuth, handle((req) => {
   const familyId = needFamily(req.user)
+  if (db.prepare('SELECT owner_id FROM families WHERE id = ?').get(familyId).owner_id !== req.user.id) fail(403, 'Sólo quien administra la familia puede cambiar el código')
   db.prepare('UPDATE families SET invite_code = ? WHERE id = ?').run(inviteCode(), familyId)
   return familyState(familyId)
 }))
@@ -381,6 +588,10 @@ app.post('/api/schedules', requireAuth, handle((req) => {
   const hhmm = `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
   db.prepare('INSERT INTO schedules (family_id, user_id, place_id, time, days, tz, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     .run(familyId, target.id, place.id, hhmm, dayList.join(','), validTz(tz), req.user.id, now())
+  // Transparencia: todos (incluida la persona vigilada) saben que existe el aviso.
+  const who = db.prepare('SELECT name FROM users WHERE id = ?').get(target.id).name
+  const placeName = db.prepare('SELECT name FROM places WHERE id = ?').get(place.id).name
+  addEvent(familyId, req.user.id, 'schedule', `🕗 ${req.user.name} creó un aviso: si ${target.id === req.user.id ? `${who} (a sí mismo)` : who} no está en ${placeName} a las ${hhmm}, la familia recibe una alerta`, place.id)
   const schedules = familySchedules(familyId)
   io.to(room(familyId)).emit('schedules', schedules)
   return { schedules }
@@ -471,6 +682,16 @@ app.get('/api/public/share/:token', handle((req, res) => {
   }
 }))
 
+app.get('/api/health', (_req, res) => res.json({ ok: true }))
+
+// Datos del responsable para el Aviso de Privacidad (variables de entorno, no van en el código).
+app.get('/api/legal', (_req, res) => res.json({
+  name: process.env.LEGAL_NAME || '[Nombre del responsable]',
+  address: process.env.LEGAL_ADDRESS || '[Domicilio del responsable]',
+  email: process.env.LEGAL_EMAIL || '[Correo de contacto de privacidad]',
+  updated: process.env.LEGAL_UPDATED || '5 de diciembre de 2026',
+}))
+
 app.use('/api', (_req, res) => res.status(404).json({ error: 'No encontrado' }))
 
 // ---------- tiempo real ----------
@@ -483,9 +704,10 @@ io.use((socket, next) => {
 io.on('connection', (socket) => {
   const join = () => {
     const u = db.prepare('SELECT family_id FROM users WHERE id = ?').get(socket.data.userId)
-    for (const r of socket.rooms) if (r !== socket.id) socket.leave(r)
+    for (const r of socket.rooms) if (r.startsWith('family:')) socket.leave(r)
     if (u?.family_id) socket.join(room(u.family_id))
   }
+  socket.join(userRoom(socket.data.userId))
   join()
   socket.on('rejoin', join) // tras crear/unirse a una familia
 })
@@ -561,8 +783,27 @@ setInterval(() => {
 }, 60_000).unref()
 
 // Limpieza diaria del historial antiguo.
-const prune = () => db.prepare('DELETE FROM locations WHERE ts < ?').run(now() - RETENTION_DAYS * 86400_000)
-prune()
-setInterval(prune, 86400_000).unref()
+// Mantenimiento diario: historial viejo, sesiones caducadas, enlaces vencidos y respaldo.
+const BACKUP_DAYS = Number(process.env.BACKUP_DAYS ?? 7) // 0 = sin respaldos
+function backup() {
+  if (!BACKUP_DAYS) return
+  const dir = path.join(DATA_DIR, 'backups')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `homie-${new Date().toISOString().slice(0, 10)}.db`)
+  if (!fs.existsSync(file)) db.prepare('VACUUM INTO ?').run(file) // copia consistente aunque el servidor esté en uso
+  const files = fs.readdirSync(dir).filter((f) => /^homie-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort()
+  for (const f of files.slice(0, Math.max(0, files.length - BACKUP_DAYS))) fs.rmSync(path.join(dir, f))
+}
+function daily() {
+  for (const [name, fn] of [
+    ['prune', () => db.prepare('DELETE FROM locations WHERE ts < ?').run(now() - RETENTION_DAYS * 86400_000)],
+    ['sessions', pruneSessions],
+    ['links', () => db.prepare('DELETE FROM share_links WHERE expires_at < ?').run(now() - 86400_000)],
+    ['resets', () => db.prepare('DELETE FROM password_resets WHERE expires_at < ?').run(now())],
+    ['backup', backup],
+  ]) { try { fn() } catch (e) { console.error(name, e) } }
+}
+daily()
+setInterval(daily, 86400_000).unref()
 
 server.listen(PORT, () => console.log(`Homie Familia escuchando en http://localhost:${PORT}`))

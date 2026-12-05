@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const dataDir = process.env.DATA_DIR || path.resolve('data')
+export const DATA_DIR = process.env.DATA_DIR || path.resolve('data')
+const dataDir = DATA_DIR
 fs.mkdirSync(dataDir, { recursive: true })
 
 export const db = new DatabaseSync(path.join(dataDir, 'homie.db'))
@@ -145,6 +146,26 @@ addColumn('users', 'low_battery_alerted', 'INTEGER NOT NULL DEFAULT 0')
 addColumn('users', 'last_speed_alert', 'INTEGER NOT NULL DEFAULT 0')
 addColumn('families', 'stop_alert_minutes', 'INTEGER NOT NULL DEFAULT 30') // 0 = sin aviso
 addColumn('users', 'stop_alert_for', 'INTEGER NOT NULL DEFAULT 0') // ts de la parada ya avisada
+
+// Base pública: cuentas, seguridad y privacidad.
+addColumn('users', 'email', 'TEXT')                       // opcional, para recuperar la contraseña
+addColumn('users', 'terms_accepted_at', 'INTEGER')        // cuándo aceptó términos y aviso de privacidad
+addColumn('users', 'totp_secret', 'TEXT')                 // verificación en dos pasos (base32)
+addColumn('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0')
+addColumn('users', 'backup_codes', "TEXT NOT NULL DEFAULT '[]'") // códigos de respaldo (hash)
+addColumn('users', 'device_key_hash', 'TEXT')             // contraseña de OwnTracks (si usa dos pasos)
+addColumn('families', 'owner_id', 'INTEGER')              // quien administra la familia
+addColumn('sessions', 'last_used', 'INTEGER NOT NULL DEFAULT 0')
+db.exec(`
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email COLLATE NOCASE) WHERE email IS NOT NULL;
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+`)
+// Familias de versiones anteriores: el miembro más antiguo queda como administrador.
+db.exec(`UPDATE families SET owner_id = (SELECT id FROM users WHERE family_id = families.id ORDER BY created_at, id LIMIT 1) WHERE owner_id IS NULL`)
 
 export function getSetting(key) {
   return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value ?? null

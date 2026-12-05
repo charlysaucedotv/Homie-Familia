@@ -3,6 +3,7 @@ import { api, initials, timeAgo } from '../api'
 import { statusText } from '../status'
 import { disablePush, enablePush, getPushStatus, pushIsIOS, type PushStatus } from '../push'
 import type { FamilyState, Member, Place, User } from '../types'
+import { AccountSection, MembersSection, OwnTracksSection } from './Account'
 
 export function MembersPanel({ state, me, selectedId, onSelect }: { state: FamilyState; me: User; selectedId: number | null; onSelect: (m: Member) => void }) {
   return (
@@ -80,7 +81,7 @@ export function PlacesPanel({ state, draft, setDraft, pickingOnMap, setPickingOn
 }
 
 export function AlertsPanel({ state }: { state: FamilyState }) {
-  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅', help: '⚠️', stopped: '🚦', late: '⏰', overdue: '⏰', journey: '🚌', 'journey-done': '✅' }
+  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅', help: '⚠️', stopped: '🚦', schedule: '🕗', late: '⏰', overdue: '⏰', journey: '🚌', 'journey-done': '✅' }
   return (
     <ul className="list">
       {state.events.length === 0 && <li className="muted">Sin alertas por ahora.</li>}
@@ -109,11 +110,13 @@ export function SettingsPanel({ state, me, onMe, onState, onLeft, onLogout }: {
       <NotificationsSection />
       <section>
         <h3>{state.family.name}</h3>
-        <p className="muted small">Código de invitación</p>
+        <p className="muted small">Código de invitación — compártelo sólo con personas de confianza</p>
         <div className="invite">{state.family.inviteCode}</div>
         <div className="row">
           <button onClick={share}>{copied ? '¡Copiado!' : '📤 Compartir invitación'}</button>
-          <button onClick={() => confirm('El código anterior dejará de funcionar. ¿Continuar?') && api<FamilyState>('/family/invite/regenerate', { body: {} }).then(onState)}>🔄 Nuevo código</button>
+          {state.family.ownerId === me.id && (
+            <button onClick={() => confirm('El código anterior dejará de funcionar. ¿Continuar?') && api<FamilyState>('/family/invite/regenerate', { body: {} }).then(onState)}>🔄 Nuevo código</button>
+          )}
         </div>
       </section>
       <section>
@@ -122,49 +125,16 @@ export function SettingsPanel({ state, me, onMe, onState, onLeft, onLogout }: {
           Compartir mi ubicación con la familia
         </label>
       </section>
-      <section>
-        <h3>📱 Rastreo en segundo plano</h3>
-        <p className="small">
-          El navegador sólo envía tu ubicación con la app abierta. Para rastreo continuo (como Life360), instala la app gratuita
-          {' '}<a href="https://owntracks.org" target="_blank" rel="noreferrer">OwnTracks</a> (iOS/Android) y configúrala así:
-        </p>
-        <ul className="small config">
-          <li>Modo: <b>HTTP</b></li>
-          <li>URL: <code>{origin}/api/owntracks</code></li>
-          <li>Usuario: <code>{me.username}</code> · Contraseña: la de Homie</li>
-        </ul>
-        <p className="muted small">OwnTracks también mostrará a tu familia dentro de su propio mapa.</p>
-      </section>
+      <MembersSection state={state} me={me} onState={onState} />
+      <OwnTracksSection me={me} onMe={onMe} />
       <SpeedSection state={state} onState={onState} />
-      <PasswordSection username={me.username} />
+      <AccountSection me={me} onMe={onMe} onLogout={onLogout} />
       <section className="row">
         <button onClick={() => confirm('¿Salir de esta familia?') && api('/family/leave', { body: {} }).then(onLeft)}>🚪 Salir de la familia</button>
         <button onClick={onLogout}>Cerrar sesión</button>
       </section>
+      <p className="muted small legal-links"><a href="/privacidad" target="_blank">Aviso de Privacidad</a> · <a href="/terminos" target="_blank">Términos</a></p>
     </div>
-  )
-}
-
-function PasswordSection({ username }: { username: string }) {
-  const [password, setPassword] = useState('')
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
-  const save = async () => {
-    try {
-      await api('/me/password', { body: { password } })
-      setPassword('')
-      setMsg({ ok: true, text: '✅ Contraseña cambiada. Úsala también en OwnTracks.' })
-    } catch (e) { setMsg({ ok: false, text: (e as Error).message }) }
-  }
-  return (
-    <section>
-      <h3>🔑 Mi cuenta</h3>
-      <p className="small">Usuario: <code>{username}</code></p>
-      <div className="row">
-        <input type="text" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Nueva contraseña (mín. 8)" autoComplete="off" autoCapitalize="none" />
-        <button onClick={save} disabled={password.length < 8}>Cambiar</button>
-      </div>
-      {msg && <p className={msg.ok ? 'small' : 'error'}>{msg.text}</p>}
-    </section>
   )
 }
 
