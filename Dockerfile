@@ -12,6 +12,5 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY server ./server
-VOLUME /data
 EXPOSE 3001
 CMD ["node", "--disable-warning=ExperimentalWarning", "server/index.js"]
