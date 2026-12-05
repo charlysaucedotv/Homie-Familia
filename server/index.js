@@ -1,0 +1,279 @@
+// Servidor de Homie Familia: API REST + tiempo real (Socket.IO) + archivos del cliente.
+import express from 'express'
+import http from 'node:http'
+import path from 'node:path'
+import fs from 'node:fs'
+import { Server } from 'socket.io'
+import { db } from './db.js'
+import {
+  hashPassword, verifyPassword, createSession, deleteSession,
+  requireAuth, userFromToken, userFromBasicAuth, inviteCode,
+} from './auth.js'
+
+const PORT = Number(process.env.PORT || 3001)
+const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 30)
+const COLORS = ['#e8590c', '#1c7ed6', '#2f9e44', '#ae3ec9', '#f59f00', '#0ca678', '#e64980', '#5f3dc4']
+
+const app = express()
+app.use(express.json({ limit: '100kb' }))
+const server = http.createServer(app)
+const io = new Server(server)
+
+// ---------- utilidades ----------
+const now = () => Date.now()
+const room = (familyId) => `family:${familyId}`
+
+function distanceMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000
+  const toRad = (d) => (d * Math.PI) / 180
+  const dLat = toRad(lat2 - lat1)
+  const dLon = toRad(lon2 - lon1)
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(a))
+}
+
+const publicUser = (u) => ({ id: u.id, name: u.name, username: u.username, color: u.color, familyId: u.family_id, sharing: !!u.sharing })
+
+function lastLocation(userId) {
+  return db.prepare('SELECT lat, lon, acc, speed, battery, source, ts FROM locations WHERE user_id = ? ORDER BY ts DESC LIMIT 1').get(userId) ?? null
+}
+
+function memberView(u) {
+  const places = db.prepare('SELECT place_id FROM presence WHERE user_id = ?').all(u.id).map((r) => r.place_id)
+  return { ...publicUser(u), location: u.sharing ? lastLocation(u.id) : null, inPlaces: places }
+}
+
+function familyState(familyId) {
+  const family = db.prepare('SELECT id, name, invite_code AS inviteCode FROM families WHERE id = ?').get(familyId)
+  const members = db.prepare('SELECT * FROM users WHERE family_id = ? ORDER BY name').all(familyId).map(memberView)
+  const places = db.prepare('SELECT id, name, lat, lon, radius FROM places WHERE family_id = ? ORDER BY name').all(familyId)
+  const events = db.prepare('SELECT id, user_id AS userId, type, place_id AS placeId, message, ts FROM events WHERE family_id = ? ORDER BY ts DESC LIMIT 50').all(familyId)
+  return { family, members, places, events }
+}
+
+function addEvent(familyId, userId, type, message, placeId = null) {
+  const ts = now()
+  const { lastInsertRowid } = db.prepare('INSERT INTO events (family_id, user_id, type, place_id, message, ts) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(familyId, userId, type, placeId, message, ts)
+  const event = { id: Number(lastInsertRowid), userId, type, placeId, message, ts }
+  io.to(room(familyId)).emit('event', event)
+  return event
+}
+
+const broadcastMember = (userId) => {
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(userId)
+  if (u?.family_id) io.to(room(u.family_id)).emit('member', memberView(u))
+}
+
+// Geocercas: entrada si d <= radio, salida si d > radio + margen (evita rebotes por imprecisión del GPS).
+function checkGeofences(user, lat, lon, acc) {
+  if (!user.family_id || (acc != null && acc > 250)) return
+  const places = db.prepare('SELECT * FROM places WHERE family_id = ?').all(user.family_id)
+  const inside = new Set(db.prepare('SELECT place_id FROM presence WHERE user_id = ?').all(user.id).map((r) => r.place_id))
+  for (const p of places) {
+    const d = distanceMeters(lat, lon, p.lat, p.lon)
+    if (!inside.has(p.id) && d <= p.radius) {
+      db.prepare('INSERT OR IGNORE INTO presence (user_id, place_id, since) VALUES (?, ?, ?)').run(user.id, p.id, now())
+      addEvent(user.family_id, user.id, 'arrive', `${user.name} llegó a ${p.name}`, p.id)
+    } else if (inside.has(p.id) && d > p.radius + 30) {
+      db.prepare('DELETE FROM presence WHERE user_id = ? AND place_id = ?').run(user.id, p.id)
+      addEvent(user.family_id, user.id, 'leave', `${user.name} salió de ${p.name}`, p.id)
+    }
+  }
+}
+
+function saveLocation(user, body, source) {
+  const lat = Number(body.lat), lon = Number(body.lon)
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    throw Object.assign(new Error('Coordenadas inválidas'), { status: 400 })
+  }
+  const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+  const ts = Math.min(num(body.ts) ?? now(), now())
+  db.prepare('INSERT INTO locations (user_id, lat, lon, acc, speed, battery, source, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(user.id, lat, lon, num(body.acc), num(body.speed), num(body.battery), source, ts)
+  if (user.sharing) {
+    checkGeofences(user, lat, lon, num(body.acc))
+    broadcastMember(user.id)
+  }
+}
+
+const handle = (fn) => (req, res) => {
+  try {
+    const result = fn(req, res)
+    if (result !== undefined && !res.headersSent) res.json(result)
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'Error interno' })
+    if (!err.status) console.error(err)
+  }
+}
+const fail = (status, message) => { throw Object.assign(new Error(message), { status }) }
+const needFamily = (user) => user.family_id || fail(400, 'Primero crea o únete a una familia')
+
+// ---------- autenticación ----------
+app.post('/api/register', handle((req) => {
+  const { name, username, password } = req.body || {}
+  if (!name?.trim() || !username?.trim() || !password) fail(400, 'Faltan datos')
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) fail(400, 'Usuario: 3-32 letras, números, . _ -')
+  if (password.length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres')
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) fail(409, 'Ese usuario ya existe')
+  const count = db.prepare('SELECT COUNT(*) AS c FROM users').get().c
+  const { lastInsertRowid } = db.prepare('INSERT INTO users (name, username, pass_hash, color, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(name.trim().slice(0, 40), username, hashPassword(password), COLORS[count % COLORS.length], now())
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(lastInsertRowid)
+  return { token: createSession(user.id), user: publicUser(user) }
+}))
+
+app.post('/api/login', handle((req) => {
+  const { username, password } = req.body || {}
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username || '')
+  if (!user || !verifyPassword(password || '', user.pass_hash)) fail(401, 'Usuario o contraseña incorrectos')
+  return { token: createSession(user.id), user: publicUser(user) }
+}))
+
+app.post('/api/logout', requireAuth, handle((req) => { deleteSession(req.token); return { ok: true } }))
+app.get('/api/me', requireAuth, handle((req) => ({ user: publicUser(req.user) })))
+
+app.patch('/api/me', requireAuth, handle((req) => {
+  const { sharing, name } = req.body || {}
+  if (typeof sharing === 'boolean') db.prepare('UPDATE users SET sharing = ? WHERE id = ?').run(sharing ? 1 : 0, req.user.id)
+  if (typeof name === 'string' && name.trim()) db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name.trim().slice(0, 40), req.user.id)
+  broadcastMember(req.user.id)
+  return { user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
+}))
+
+// ---------- familia ----------
+app.post('/api/family', requireAuth, handle((req) => {
+  const name = (req.body?.name || '').trim() || 'Mi familia'
+  const { lastInsertRowid } = db.prepare('INSERT INTO families (name, invite_code, created_at) VALUES (?, ?, ?)').run(name.slice(0, 60), inviteCode(), now())
+  db.prepare('UPDATE users SET family_id = ? WHERE id = ?').run(lastInsertRowid, req.user.id)
+  db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
+  return familyState(Number(lastInsertRowid))
+}))
+
+app.post('/api/family/join', requireAuth, handle((req) => {
+  const code = String(req.body?.code || '').trim().toUpperCase()
+  const family = db.prepare('SELECT * FROM families WHERE invite_code = ?').get(code)
+  if (!family) fail(404, 'Código de invitación no válido')
+  db.prepare('UPDATE users SET family_id = ? WHERE id = ?').run(family.id, req.user.id)
+  db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
+  addEvent(family.id, req.user.id, 'join', `${req.user.name} se unió a la familia`)
+  broadcastMember(req.user.id)
+  return familyState(family.id)
+}))
+
+app.post('/api/family/leave', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  db.prepare('UPDATE users SET family_id = NULL WHERE id = ?').run(req.user.id)
+  db.prepare('DELETE FROM presence WHERE user_id = ?').run(req.user.id)
+  addEvent(familyId, null, 'leave-family', `${req.user.name} salió de la familia`)
+  io.to(room(familyId)).emit('member-removed', { id: req.user.id })
+  return { ok: true }
+}))
+
+app.post('/api/family/invite/regenerate', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  db.prepare('UPDATE families SET invite_code = ? WHERE id = ?').run(inviteCode(), familyId)
+  return familyState(familyId)
+}))
+
+app.get('/api/family/state', requireAuth, handle((req) => familyState(needFamily(req.user))))
+
+// ---------- ubicaciones ----------
+app.post('/api/location', requireAuth, handle((req) => { saveLocation(req.user, req.body || {}, 'web'); return { ok: true } }))
+
+app.get('/api/history/:userId', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const target = db.prepare('SELECT * FROM users WHERE id = ? AND family_id = ?').get(Number(req.params.userId), familyId)
+  if (!target) fail(404, 'Miembro no encontrado')
+  if (!target.sharing && target.id !== req.user.id) return { points: [] }
+  const hours = Math.min(Math.max(Number(req.query.hours) || 24, 1), 24 * 7)
+  const points = db.prepare('SELECT lat, lon, ts FROM locations WHERE user_id = ? AND ts >= ? ORDER BY ts')
+    .all(target.id, now() - hours * 3600_000)
+  return { points }
+}))
+
+// OwnTracks (modo HTTP): permite rastreo en segundo plano con la app nativa gratuita de iOS/Android.
+// URL: https://tu-servidor/api/owntracks  —  Usuario/contraseña: los mismos de Homie.
+app.post('/api/owntracks', handle((req, res) => {
+  const user = userFromBasicAuth(req)
+  if (!user) { res.set('WWW-Authenticate', 'Basic realm="Homie"'); return res.status(401).json([]) }
+  const m = req.body || {}
+  if (m._type === 'location') {
+    saveLocation(user, { lat: m.lat, lon: m.lon, acc: m.acc, battery: m.batt, speed: m.vel != null ? m.vel / 3.6 : null, ts: m.tst ? m.tst * 1000 : undefined }, 'owntracks')
+  }
+  // OwnTracks espera un arreglo JSON; devolvemos a los demás miembros para que aparezcan en su mapa.
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id)
+  if (!fresh.family_id) return []
+  return db.prepare('SELECT * FROM users WHERE family_id = ? AND id != ? AND sharing = 1').all(fresh.family_id, user.id)
+    .map((u) => ({ u, loc: lastLocation(u.id) }))
+    .filter(({ loc }) => loc)
+    .flatMap(({ u, loc }) => {
+      const tid = u.name.slice(0, 2).toUpperCase()
+      return [
+        { _type: 'location', lat: loc.lat, lon: loc.lon, tst: Math.floor(loc.ts / 1000), acc: loc.acc ?? undefined, batt: loc.battery ?? undefined, tid, topic: `owntracks/${u.username}/homie` },
+        { _type: 'card', name: u.name, tid, topic: `owntracks/${u.username}/homie` },
+      ]
+    })
+}))
+
+// ---------- lugares ----------
+app.post('/api/places', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const { name, lat, lon, radius } = req.body || {}
+  if (!name?.trim() || !Number.isFinite(lat) || !Number.isFinite(lon)) fail(400, 'Datos del lugar inválidos')
+  const r = Math.min(Math.max(Number(radius) || 150, 50), 5000)
+  db.prepare('INSERT INTO places (family_id, name, lat, lon, radius, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(familyId, name.trim().slice(0, 40), lat, lon, r, req.user.id, now())
+  const state = familyState(familyId)
+  io.to(room(familyId)).emit('places', state.places)
+  return state
+}))
+
+app.delete('/api/places/:id', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  db.prepare('DELETE FROM places WHERE id = ? AND family_id = ?').run(Number(req.params.id), familyId)
+  const state = familyState(familyId)
+  io.to(room(familyId)).emit('places', state.places)
+  return state
+}))
+
+// ---------- SOS ----------
+app.post('/api/sos', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  if (req.body?.lat != null) saveLocation(req.user, req.body, 'web')
+  addEvent(familyId, req.user.id, 'sos', `🚨 ${req.user.name} pidió ayuda (SOS)`)
+  return { ok: true }
+}))
+
+app.use('/api', (_req, res) => res.status(404).json({ error: 'No encontrado' }))
+
+// ---------- tiempo real ----------
+io.use((socket, next) => {
+  const user = userFromToken(socket.handshake.auth?.token)
+  if (!user) return next(new Error('No autorizado'))
+  socket.data.userId = user.id
+  next()
+})
+io.on('connection', (socket) => {
+  const join = () => {
+    const u = db.prepare('SELECT family_id FROM users WHERE id = ?').get(socket.data.userId)
+    for (const r of socket.rooms) if (r !== socket.id) socket.leave(r)
+    if (u?.family_id) socket.join(room(u.family_id))
+  }
+  join()
+  socket.on('rejoin', join) // tras crear/unirse a una familia
+})
+
+// ---------- cliente compilado ----------
+const dist = path.resolve('dist')
+if (fs.existsSync(dist)) {
+  app.use(express.static(dist))
+  app.get(/^\/(?!api|socket\.io).*/, (_req, res) => res.sendFile(path.join(dist, 'index.html')))
+}
+
+// Limpieza diaria del historial antiguo.
+const prune = () => db.prepare('DELETE FROM locations WHERE ts < ?').run(now() - RETENTION_DAYS * 86400_000)
+prune()
+setInterval(prune, 86400_000).unref()
+
+server.listen(PORT, () => console.log(`Homie Familia escuchando en http://localhost:${PORT}`))

@@ -1,0 +1,80 @@
+// Base de datos SQLite usando el módulo integrado de Node (node:sqlite, Node >= 22.13).
+import { DatabaseSync } from 'node:sqlite'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const dataDir = process.env.DATA_DIR || path.resolve('data')
+fs.mkdirSync(dataDir, { recursive: true })
+
+export const db = new DatabaseSync(path.join(dataDir, 'homie.db'))
+
+db.exec(`
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS families (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL,
+  invite_code TEXT NOT NULL UNIQUE,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL,
+  username   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  pass_hash  TEXT NOT NULL,
+  color      TEXT NOT NULL,
+  family_id  INTEGER REFERENCES families(id) ON DELETE SET NULL,
+  sharing    INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token      TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS locations (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  lat     REAL NOT NULL,
+  lon     REAL NOT NULL,
+  acc     REAL,
+  speed   REAL,
+  battery INTEGER,
+  source  TEXT NOT NULL DEFAULT 'web',
+  ts      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_locations_user_ts ON locations(user_id, ts);
+
+CREATE TABLE IF NOT EXISTS places (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  family_id  INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  lat        REAL NOT NULL,
+  lon        REAL NOT NULL,
+  radius     REAL NOT NULL,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS presence (
+  user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
+  since    INTEGER NOT NULL,
+  PRIMARY KEY (user_id, place_id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+  user_id   INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  type      TEXT NOT NULL,
+  place_id  INTEGER REFERENCES places(id) ON DELETE SET NULL,
+  message   TEXT NOT NULL,
+  ts        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_family_ts ON events(family_id, ts);
+`)

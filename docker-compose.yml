@@ -1,0 +1,26 @@
+# Uso: define DOMAIN en un archivo .env (ej. DOMAIN=familia.midominio.com) y ejecuta: docker compose up -d
+# Caddy obtiene el certificado HTTPS automáticamente (el GPS del navegador sólo funciona con HTTPS).
+services:
+  homie:
+    build: .
+    restart: unless-stopped
+    environment:
+      - RETENTION_DAYS=30
+    volumes:
+      - homie-data:/data
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    command: caddy reverse-proxy --from ${DOMAIN:?Define DOMAIN en .env} --to homie:3001
+    volumes:
+      - caddy-data:/data
+    depends_on:
+      - homie
+
+volumes:
+  homie-data:
+  caddy-data:
