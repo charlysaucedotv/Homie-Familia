@@ -141,6 +141,15 @@ app.patch('/api/me', requireAuth, handle((req) => {
   return { user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) }
 }))
 
+app.post('/api/me/password', requireAuth, handle((req) => {
+  const password = req.body?.password || ''
+  if (password.length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres')
+  db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?').run(hashPassword(password), req.user.id)
+  // Cierra las demás sesiones abiertas; la actual sigue activa.
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user.id, req.token)
+  return { ok: true }
+}))
+
 // ---------- familia ----------
 app.post('/api/family', requireAuth, handle((req) => {
   const name = (req.body?.name || '').trim() || 'Mi familia'
