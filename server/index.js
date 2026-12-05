@@ -5,6 +5,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { Server } from 'socket.io'
 import { db } from './db.js'
+import { vapidPublicKey, saveSubscription, removeSubscription, pushToUsers } from './push.js'
 import {
   hashPassword, verifyPassword, createSession, deleteSession,
   requireAuth, userFromToken, userFromBasicAuth, inviteCode,
@@ -44,7 +45,7 @@ function memberView(u) {
 }
 
 function familyState(familyId) {
-  const family = db.prepare('SELECT id, name, invite_code AS inviteCode FROM families WHERE id = ?').get(familyId)
+  const family = db.prepare('SELECT id, name, invite_code AS inviteCode, speed_limit AS speedLimit FROM families WHERE id = ?').get(familyId)
   const members = db.prepare('SELECT * FROM users WHERE family_id = ? ORDER BY name').all(familyId).map(memberView)
   const places = db.prepare('SELECT id, name, lat, lon, radius FROM places WHERE family_id = ? ORDER BY name').all(familyId)
   const events = db.prepare('SELECT id, user_id AS userId, type, place_id AS placeId, message, ts FROM events WHERE family_id = ? ORDER BY ts DESC LIMIT 50').all(familyId)
@@ -57,6 +58,16 @@ function addEvent(familyId, userId, type, message, placeId = null) {
     .run(familyId, userId, type, placeId, message, ts)
   const event = { id: Number(lastInsertRowid), userId, type, placeId, message, ts }
   io.to(room(familyId)).emit('event', event)
+  // Notificación push a los demás miembros (al autor no le avisamos de lo que él mismo hizo).
+  const recipients = db.prepare('SELECT id FROM users WHERE family_id = ? AND id IS NOT ?').all(familyId, userId).map((r) => r.id)
+  const urgent = type === 'sos'
+  pushToUsers(recipients, {
+    title: urgent ? '🚨 SOS — Homie Familia' : 'Homie Familia',
+    body: message,
+    tag: urgent ? `sos-${ts}` : `${type}-${userId ?? 0}`,
+    urgent,
+    url: userId ? `/?member=${userId}` : '/',
+  }, { urgent }).catch(() => {})
   return event
 }
 
@@ -82,7 +93,8 @@ function checkGeofences(user, lat, lon, acc) {
   }
 }
 
-function saveLocation(user, body, source) {
+function saveLocation(staleUser, body, source) {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(staleUser.id)
   const lat = Number(body.lat), lon = Number(body.lon)
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
     throw Object.assign(new Error('Coordenadas inválidas'), { status: 400 })
@@ -93,8 +105,32 @@ function saveLocation(user, body, source) {
     .run(user.id, lat, lon, num(body.acc), num(body.speed), num(body.battery), source, ts)
   if (user.sharing) {
     checkGeofences(user, lat, lon, num(body.acc))
+    checkBattery(user, num(body.battery))
+    checkSpeed(user, num(body.speed), num(body.acc))
     broadcastMember(user.id)
   }
+}
+
+// Batería baja: avisa una vez al bajar de 15 % y se rearma al pasar de 30 %.
+function checkBattery(user, battery) {
+  if (!user.family_id || battery == null) return
+  if (battery <= 15 && !user.low_battery_alerted) {
+    db.prepare('UPDATE users SET low_battery_alerted = 1 WHERE id = ?').run(user.id)
+    addEvent(user.family_id, user.id, 'battery', `🔋 A ${user.name} le queda poca batería (${battery}%)`)
+  } else if (battery >= 30 && user.low_battery_alerted) {
+    db.prepare('UPDATE users SET low_battery_alerted = 0 WHERE id = ?').run(user.id)
+  }
+}
+
+// Exceso de velocidad: como máximo un aviso cada 15 min por persona; ignora lecturas imprecisas.
+function checkSpeed(user, speedMs, acc) {
+  if (!user.family_id || speedMs == null || (acc != null && acc > 50)) return
+  const limit = db.prepare('SELECT speed_limit FROM families WHERE id = ?').get(user.family_id)?.speed_limit ?? 0
+  const kmh = Math.round(speedMs * 3.6)
+  if (!limit || kmh <= limit || kmh > 300) return
+  if (now() - (user.last_speed_alert || 0) < 15 * 60_000) return
+  db.prepare('UPDATE users SET last_speed_alert = ? WHERE id = ?').run(now(), user.id)
+  addEvent(user.family_id, user.id, 'speed', `🚗 ${user.name} va a ${kmh} km/h (límite ${limit})`)
 }
 
 const handle = (fn) => (req, res) => {
@@ -244,6 +280,39 @@ app.delete('/api/places/:id', requireAuth, handle((req) => {
   const state = familyState(familyId)
   io.to(room(familyId)).emit('places', state.places)
   return state
+}))
+
+// ---------- ajustes de familia ----------
+app.patch('/api/family', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  const { speedLimit, name } = req.body || {}
+  if (speedLimit !== undefined) {
+    const v = Number(speedLimit)
+    if (!Number.isFinite(v) || v < 0 || v > 250) fail(400, 'Límite de velocidad inválido')
+    db.prepare('UPDATE families SET speed_limit = ? WHERE id = ?').run(Math.round(v), familyId)
+  }
+  if (typeof name === 'string' && name.trim()) db.prepare('UPDATE families SET name = ? WHERE id = ?').run(name.trim().slice(0, 60), familyId)
+  const state = familyState(familyId)
+  io.to(room(familyId)).emit('family', state.family)
+  return state
+}))
+
+// ---------- notificaciones push ----------
+app.get('/api/push/key', (_req, res) => res.json({ key: vapidPublicKey }))
+app.post('/api/push/subscribe', requireAuth, handle((req) => { saveSubscription(req.user.id, req.body?.subscription); return { ok: true } }))
+app.post('/api/push/unsubscribe', requireAuth, handle((req) => { removeSubscription(String(req.body?.endpoint || '')); return { ok: true } }))
+app.post('/api/push/test', requireAuth, async (req, res) => {
+  const sent = await pushToUsers([req.user.id], { title: 'Homie Familia', body: '✅ Las notificaciones funcionan en este dispositivo', tag: 'test', url: '/' })
+  res.json({ sent })
+})
+
+// ---------- "Estoy bien" ----------
+app.post('/api/checkin', requireAuth, handle((req) => {
+  const familyId = needFamily(req.user)
+  if (req.body?.lat != null) saveLocation(req.user, req.body, 'web')
+  const where = db.prepare('SELECT p.name FROM presence pr JOIN places p ON p.id = pr.place_id WHERE pr.user_id = ? LIMIT 1').get(req.user.id)?.name
+  addEvent(familyId, req.user.id, 'checkin', `✅ ${req.user.name} avisó que está bien${where ? ` (en ${where})` : ''}`)
+  return { ok: true }
 }))
 
 // ---------- SOS ----------

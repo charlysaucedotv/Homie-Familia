@@ -75,3 +75,10 @@ button.sos { background: var(--danger); color: #fff; border: 0; font-weight: 800
 .avatar-pin.stale { filter: grayscale(.7); opacity: .75; }
 .place-label { background: rgba(95,61,196,.85); color: #fff; border: 0; font-weight: 600; box-shadow: none; }
 .place-label::before { display: none; }
+
+button.checkin { width: 100%; margin: 4px 0 8px; background: #ebfbee; border-color: #b2f2bb; color: #2b8a3e; font-weight: 600; }
+.history-range { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 4px; border-top: 1px solid var(--border); }
+.history-range button { padding: 4px 10px; font-size: 13px; }
+.notice { background: #fff9db; border: 1px solid #ffe066; border-radius: 10px; padding: 10px; line-height: 1.6; }
+select { font: inherit; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
+.toast.battery { background: #e67700; } .toast.speed { background: #c92a2a; } .toast.checkin { background: #2b8a3e; }
