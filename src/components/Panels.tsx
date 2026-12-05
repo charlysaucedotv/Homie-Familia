@@ -1,26 +1,20 @@
 import { useEffect, useState } from 'react'
 import { api, initials, timeAgo } from '../api'
+import { statusText } from '../status'
 import { disablePush, enablePush, getPushStatus, pushIsIOS, type PushStatus } from '../push'
 import type { FamilyState, Member, Place, User } from '../types'
-
-const placeName = (places: Place[], ids: number[]) => places.find((p) => ids.includes(p.id))?.name
 
 export function MembersPanel({ state, me, selectedId, onSelect }: { state: FamilyState; me: User; selectedId: number | null; onSelect: (m: Member) => void }) {
   return (
     <ul className="list">
       {state.members.map((m) => {
-        const where = placeName(state.places, m.inPlaces)
         const loc = m.location
         return (
           <li key={m.id} className={m.id === selectedId ? 'selected' : ''} onClick={() => onSelect(m)}>
             <div className="avatar" style={{ background: m.color }}>{initials(m.name)}</div>
             <div className="grow">
               <strong>{m.name}{m.id === me.id && ' (tú)'}</strong>
-              <div className="muted small">
-                {!m.sharing ? '⏸️ Ubicación pausada'
-                  : !loc ? 'Sin ubicación todavía'
-                  : <>{where ? `📍 En ${where}` : `${loc.lat.toFixed(4)}, ${loc.lon.toFixed(4)}`} · {timeAgo(loc.ts)}{loc.speed && loc.speed > 2 ? ` · 🚗 ${Math.round(loc.speed * 3.6)} km/h` : ''}</>}
-              </div>
+              <div className="muted small">{statusText(m)}{m.location ? ` · ${timeAgo(m.location.ts)}` : ''}</div>
             </div>
             {loc?.battery != null && <span className={`battery ${loc.battery <= 20 ? 'low' : ''}`}>🔋{loc.battery}%</span>}
           </li>
@@ -86,12 +80,12 @@ export function PlacesPanel({ state, draft, setDraft, pickingOnMap, setPickingOn
 }
 
 export function AlertsPanel({ state }: { state: FamilyState }) {
-  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅' }
+  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅', help: '⚠️', stopped: '🚦' }
   return (
     <ul className="list">
       {state.events.length === 0 && <li className="muted">Sin alertas por ahora.</li>}
       {state.events.map((e) => (
-        <li key={e.id} className={e.type === 'sos' ? 'sos' : ''}>
+        <li key={e.id} className={e.type === 'sos' || e.type === 'help' ? 'sos' : ''}>
           <span className="event-icon">{icon[e.type] ?? '•'}</span>
           <div className="grow">{e.message}<div className="muted small">{new Date(e.ts).toLocaleString()}</div></div>
         </li>
@@ -228,6 +222,16 @@ function SpeedSection({ state, onState }: { state: FamilyState; onState: (s: Fam
           {[80, 90, 100, 110, 120, 130, 140].map((v) => <option key={v} value={v}>{v} km/h</option>)}
         </select>
       </div>
+      <h3>🚦 Aviso de “sin moverse”</h3>
+      <p className="small">Si alguien venía en camino y se detiene fuera de un lugar conocido (tráfico, descompostura, sin batería o sin señal), avisa a la familia después de:</p>
+      <div className="row">
+        <select value={String(state.family.stopAlertMinutes ?? 30)} onChange={(e) =>
+          api<FamilyState>('/family', { method: 'PATCH', body: { stopAlertMinutes: Number(e.target.value) } }).then(onState).catch((er) => alert(er.message))}>
+          <option value="0">Desactivado</option>
+          {[15, 20, 30, 45, 60].map((v) => <option key={v} value={v}>{v} minutos</option>)}
+        </select>
+      </div>
+      <p className="muted small">Consejo: guarda como lugares los sitios donde se quedan seguido (trabajo, escuela, casa de los abuelos) para evitar avisos de más.</p>
     </section>
   )
 }

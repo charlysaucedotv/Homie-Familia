@@ -19,6 +19,16 @@ function FlyTo({ target }: { target: [number, number] | null }) {
   return null
 }
 
+function FitTo({ target }: { target: [number, number][] | null }) {
+  const map = useMap()
+  useEffect(() => {
+    if (!target || target.length === 0) return
+    if (target.length === 1) map.flyTo(target[0], 16, { duration: 0.8 })
+    else map.flyToBounds(L.latLngBounds(target), { padding: [50, 50], maxZoom: 16, duration: 0.8 })
+  }, [target, map])
+  return null
+}
+
 function FitOnce({ points }: { points: [number, number][] }) {
   const map = useMap()
   const has = points.length > 0
@@ -43,6 +53,7 @@ interface Props {
   flyTarget: [number, number] | null
   history: [number, number][]
   draftPlace: { lat: number; lon: number; radius: number } | null
+  fitTarget?: [number, number][] | null
   onSelect: (id: number) => void
   onMapClick?: (lat: number, lon: number) => void
 }
@@ -54,7 +65,7 @@ function useNow(intervalMs = 60_000) {
   return now
 }
 
-export function FamilyMap({ members, places, selectedId, flyTarget, history, draftPlace, onSelect, onMapClick }: Props) {
+export function FamilyMap({ members, places, selectedId, flyTarget, history, draftPlace, fitTarget = null, onSelect, onMapClick }: Props) {
   const located = members.filter((m) => m.location)
   const points = located.map((m) => [m.location!.lat, m.location!.lon] as [number, number])
   const selected = members.find((m) => m.id === selectedId)
@@ -68,6 +79,7 @@ export function FamilyMap({ members, places, selectedId, flyTarget, history, dra
       />
       <FitOnce points={points} />
       <FlyTo target={flyTarget} />
+      <FitTo target={fitTarget} />
       <ClickHandler onClick={onMapClick} />
       {places.map((p) => (
         <Circle key={p.id} center={[p.lat, p.lon]} radius={p.radius} pathOptions={{ color: '#5f3dc4', weight: 2, fillOpacity: 0.1 }}>

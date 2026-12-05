@@ -6,6 +6,7 @@ import { AuthScreen } from './components/AuthScreen'
 import { FamilySetup } from './components/FamilySetup'
 import { FamilyMap } from './components/FamilyMap'
 import { AlertsPanel, MembersPanel, PlacesPanel, SettingsPanel } from './components/Panels'
+import { MemberDetail } from './components/MemberDetail'
 import { useLocationSharing } from './useLocationSharing'
 
 type Tab = 'family' | 'places' | 'alerts' | 'settings'
@@ -52,7 +53,7 @@ function Home({ me, setMe, state, setState, logout }: {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [flyTarget, setFlyTarget] = useState<[number, number] | null>(null)
   const [history, setHistory] = useState<[number, number][]>([])
-  const [historyHours, setHistoryHours] = useState(24)
+  const [fitTarget, setFitTarget] = useState<[number, number][] | null>(null)
   const [draft, setDraft] = useState<{ lat: number; lon: number; radius: number } | null>(null)
   const [picking, setPicking] = useState(false)
   const [toast, setToast] = useState<FamilyEvent | null>(null)
@@ -85,16 +86,15 @@ function Home({ me, setMe, state, setState, logout }: {
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), toast.type === 'sos' ? 15000 : 5000); return () => clearTimeout(t) }, [toast])
 
-  const loadHistory = useCallback((id: number, hours: number) => {
-    api<{ points: { lat: number; lon: number }[] }>(`/history/${id}?hours=${hours}`)
-      .then((r) => setHistory(r.points.map((p) => [p.lat, p.lon]))).catch(() => setHistory([]))
-  }, [])
-
   const selectMember = useCallback((m: Member) => {
     setSelectedId(m.id)
+    setTab('family')
+    setPanelOpen(true)
     if (m.location) setFlyTarget([m.location.lat, m.location.lon])
-    loadHistory(m.id, historyHours)
-  }, [loadHistory, historyHours])
+  }, [])
+
+  const closeMember = () => { setSelectedId(null); setHistory([]) }
+  const selectedMember = state.members.find((m) => m.id === selectedId) ?? null
 
   // Al abrir desde una notificación (/?member=ID) enfoca a esa persona.
   const openedFromLink = useRef(false)
@@ -116,6 +116,15 @@ function Home({ me, setMe, state, setState, logout }: {
       .catch((e) => alert(e.message))
   }
 
+  const help = () => {
+    const detail = prompt('¿Qué pasa? (opcional, por ejemplo: "se ponchó la llanta", "se descompuso el carro")')
+    if (detail === null) return // canceló
+    const c = position?.coords
+    api('/help', { body: { message: detail, ...(c ? { lat: c.latitude, lon: c.longitude, acc: c.accuracy } : {}) } })
+      .then(() => setToast({ id: -2, userId: me.id, type: 'help', placeId: null, message: '⚠️ Avisaste a tu familia. Verán dónde estás.', ts: Date.now() }))
+      .catch((e) => alert(e.message))
+  }
+
   const sos = () => {
     if (!confirm('¿Enviar alerta SOS a toda la familia?')) return
     const c = position?.coords
@@ -126,8 +135,8 @@ function Home({ me, setMe, state, setState, logout }: {
     <div className={`app ${picking ? 'picking' : ''}`}>
       <FamilyMap
         members={state.members} places={state.places} selectedId={selectedId} flyTarget={flyTarget}
-        history={history} draftPlace={draft}
-        onSelect={(id) => { const m = state.members.find((x) => x.id === id); if (m) { selectMember(m); setTab('family'); setPanelOpen(true) } }}
+        history={history} draftPlace={draft} fitTarget={fitTarget}
+        onSelect={(id) => { const m = state.members.find((x) => x.id === id); if (m) selectMember(m) }}
         onMapClick={picking ? (lat, lon) => { setDraft({ lat, lon, radius: draft?.radius ?? 150 }); setPicking(false); setPanelOpen(true) } : undefined}
       />
 
@@ -156,22 +165,22 @@ function Home({ me, setMe, state, setState, logout }: {
           ))}
         </nav>
         <div className="panel-body">
-          {tab === 'family' && (
+          {tab === 'family' && (selectedMember ? (
+            <MemberDetail member={selectedMember} onBack={closeMember}
+              onFly={(lat, lon) => { setFlyTarget([lat, lon]); if (window.innerWidth < 700) setPanelOpen(false) }}
+              onFit={(pts) => { setFitTarget(pts); if (window.innerWidth < 700) setPanelOpen(false) }}
+              onRoute={setHistory}
+              onSavePlace={(lat, lon) => { setDraft({ lat, lon, radius: 150 }); setFlyTarget([lat, lon]); setTab('places') }} />
+          ) : (
             <>
-              <button className="checkin" onClick={checkin}>✅ Avisar que estoy bien</button>
+              <div className="row quick-actions">
+                <button className="checkin" onClick={checkin}>✅ Estoy bien</button>
+                <button className="help" onClick={help}>⚠️ Tengo un problema</button>
+              </div>
               <MembersPanel state={state} me={me} selectedId={selectedId} onSelect={selectMember} />
-              {selectedId && (
-                <div className="history-range">
-                  <span className="muted small">Recorrido:</span>
-                  {[[24, 'Hoy'], [72, '3 días'], [168, '7 días']].map(([h, label]) => (
-                    <button key={h} className={historyHours === h ? 'active' : ''}
-                      onClick={() => { setHistoryHours(Number(h)); loadHistory(selectedId, Number(h)) }}>{label}</button>
-                  ))}
-                  <button onClick={() => { setSelectedId(null); setHistory([]) }}>✕</button>
-                </div>
-              )}
+              <p className="muted small hint-text">Toca a alguien para ver su día, sus trayectos y cómo llegar.</p>
             </>
-          )}
+          ))}
           {tab === 'places' && (
             <PlacesPanel state={state} draft={draft} setDraft={(d) => { setDraft(d); if (d) setFlyTarget([d.lat, d.lon]) }}
               pickingOnMap={picking} setPickingOnMap={(b) => { setPicking(b); if (b && window.innerWidth < 700) setPanelOpen(false) }}

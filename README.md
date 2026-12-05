@@ -14,7 +14,11 @@ la ubicación de tu familia vive sólo en tu servidor.
 - 🪫 **Aviso de batería baja** (≤ 15 %) antes de que alguien se quede sin teléfono.
 - 🚗 **Aviso de exceso de velocidad** con límite configurable por familia.
 - 🔋 Batería, velocidad, precisión y “visto hace…” de cada miembro.
-- 🧭 **Historial de recorrido** de hoy, 3 o 7 días (toca a un miembro).
+- 📋 **Línea de tiempo por persona** (hoy, ayer y 7 días): lugares con hora de llegada y salida, trayectos con duración, distancia y velocidad máxima.
+- 🚗 **Estado en vivo**: “En Escuela desde 8:05”, “En camino · 45 km/h” o “Sin moverse desde 17:10 (25 min)”.
+- 🚦 **Aviso de “sin moverse”**: si alguien venía en camino y se detiene fuera de un lugar conocido (tráfico, descompostura, sin batería o sin señal).
+- ⚠️ **“Tengo un problema”**: aviso no urgente (llanta ponchada, descompostura) con la ubicación.
+- 🧭 **Cómo llegar**: abre Google Maps, Waze o Apple Maps con la ruta hasta esa persona.
 - ⏸️ Pausar la ubicación cuando quieras.
 - 📱 **Rastreo en segundo plano** con la app gratuita [OwnTracks](https://owntracks.org) (iOS/Android).
 - 📲 Instalable como app (PWA) desde el navegador del celular.
@@ -114,7 +118,9 @@ En Ajustes de la app web verás estos datos ya rellenados para cada persona.
 | POST/DELETE | `/api/places` | Geocercas |
 | POST | `/api/sos` | Alerta SOS |
 | POST | `/api/checkin` | Aviso “Estoy bien” |
-| PATCH | `/api/family` | Ajustes de familia (`speedLimit` en km/h, 0 = apagado) |
+| POST | `/api/help` | Aviso “Tengo un problema” (`message` opcional) |
+| GET | `/api/timeline/:userId?from=&to=` | Línea de tiempo (estancias y trayectos, máx. 2 días por consulta) |
+| PATCH | `/api/family` | Ajustes de familia (`speedLimit` en km/h y `stopAlertMinutes`; 0 = apagado) |
 | GET/POST | `/api/push/key`, `/api/push/subscribe`, `/api/push/unsubscribe`, `/api/push/test` | Notificaciones push |
 | POST | `/api/owntracks` | Endpoint para OwnTracks (Basic auth) |
 
