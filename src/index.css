@@ -123,3 +123,22 @@ input.time { width: auto; flex: 0 0 auto; padding: 7px 10px; }
 .share-panel { max-height: 45vh; }
 .share-panel .detail-head { display: flex; align-items: center; gap: 10px; padding: 4px 0 8px; }
 @media (min-width: 700px) { .share-panel { top: auto; bottom: 12px; } }
+
+/* Cuenta, seguridad y páginas legales */
+.legal { max-width: 760px; margin: 0 auto; padding: 24px 20px 60px; line-height: 1.6; height: 100%; overflow-y: auto; }
+.legal h1 { margin: 12px 0 4px; } .legal h2 { font-size: 17px; margin: 22px 0 6px; } .legal li { margin: 4px 0; }
+.legal-links { text-align: center; margin: 12px 0 0; }
+.legal-links a, .legal a { color: var(--accent); }
+.card .switch { align-items: flex-start; } .card .switch input { margin-top: 3px; }
+a.button { display: block; text-align: center; padding: 10px; border-radius: 10px; text-decoration: none; }
+a.button.primary { background: var(--accent); color: #fff; font-weight: 600; }
+button.danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+button.link.danger, .links button.link.danger { color: var(--danger); background: none; border: 0; }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.danger-card { background: #fff5f5; border-color: #ffc9c9; }
+.twofa { margin: 8px 0; }
+.codes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+.codes code { text-align: center; font-size: 15px; }
+code.big { font-size: 18px; display: inline-block; margin: 6px 0; user-select: all; }
+img.qr { align-self: center; border-radius: 8px; background: #fff; }
+.settings .row input { min-width: 0; }

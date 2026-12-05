@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
 import { api, getToken, setToken } from './api'
 import type { FamilyEvent, FamilyState, Member, Place, Schedule, User } from './types'
-import { AuthScreen } from './components/AuthScreen'
+import { AuthScreen, TermsGate } from './components/AuthScreen'
 import { FamilySetup } from './components/FamilySetup'
 import { FamilyMap } from './components/FamilyMap'
 import { AlertsPanel, MembersPanel, PlacesPanel, SettingsPanel } from './components/Panels'
@@ -43,6 +43,7 @@ export default function App() {
     if (user.familyId) setState(await api<FamilyState>('/family/state').catch(() => null))
     setMe(user)
   }} />
+  if (me.termsAccepted === false) return <TermsGate user={me} onAccepted={setMe} onLogout={logout} />
   if (!state) return <FamilySetup user={me} onLogout={logout} onDone={(s) => { setState(s); setMe({ ...me, familyId: s.family.id }) }} />
   return <Home me={me} setMe={setMe} state={state} setState={setState} logout={logout} />
 }
@@ -76,6 +77,8 @@ function Home({ me, setMe, state, setState, logout }: {
     socket.on('member-removed', ({ id }: { id: number }) => setState((s) => s && ({ ...s, members: s.members.filter((m) => m.id !== id) })))
     socket.on('places', (places: Place[]) => setState((s) => s && ({ ...s, places })))
     socket.on('family', (family: FamilyState['family']) => setState((s) => s && ({ ...s, family })))
+    // Te sacaron de la familia (o saliste desde otro teléfono): vuelve a la pantalla inicial.
+    socket.on('removed', () => { setState(null); api<{ user: User }>('/me').then((r) => setMe(r.user)).catch(() => {}) })
     socket.on('schedules', (schedules: Schedule[]) => setState((s) => s && ({ ...s, schedules })))
     socket.on('event', (e: FamilyEvent) => {
       setState((s) => s && ({ ...s, events: [e, ...s.events].slice(0, 50) }))
@@ -84,7 +87,7 @@ function Home({ me, setMe, state, setState, logout }: {
     // Al reconectar, refresca todo el estado.
     socket.on('connect', () => api<FamilyState>('/family/state').then(setState).catch(() => {}))
     return () => { socket.disconnect() }
-  }, [me.id, setState])
+  }, [me.id, setState, setMe])
 
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), toast.type === 'sos' ? 15000 : 5000); return () => clearTimeout(t) }, [toast])

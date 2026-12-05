@@ -25,6 +25,10 @@ la ubicación de tu familia vive sólo en tu servidor.
 - ⏸️ Pausar la ubicación cuando quieras.
 - 📱 **Rastreo en segundo plano** con la app gratuita [OwnTracks](https://owntracks.org) (iOS/Android).
 - 📲 Instalable como app (PWA) desde el navegador del celular.
+- 🔐 **Cuentas seguras:** verificación en dos pasos (app autenticadora + códigos de respaldo), recuperar contraseña por correo, cerrar otras sesiones, límite de intentos, sesiones guardadas con hash y cabeceras de seguridad (CSP).
+- 🛡️ **Consentimiento y anti-acoso:** antes de unirse se muestra quién verá tu ubicación; quien administra la familia puede sacar a alguien al instante; los avisos con horario se anuncian a toda la familia.
+- 📄 **Privacidad:** Aviso de Privacidad y Términos (`/privacidad`, `/terminos`), aceptar términos al registrarse, descargar mis datos y borrar mi cuenta con todos sus datos.
+- 💾 **Respaldos diarios** de la base de datos (se guardan los últimos 7).
 
 ## Arquitectura
 
@@ -87,6 +91,12 @@ y ponlo detrás de un proxy con HTTPS (Caddy, Nginx, Cloudflare Tunnel…).
 | `PORT` | `3001` | Puerto HTTP |
 | `DATA_DIR` | `./data` | Carpeta de la base de datos SQLite |
 | `RETENTION_DAYS` | `30` | Días que se guarda el historial de ubicaciones |
+| `APP_URL` | — | Dirección pública (p. ej. `https://homie.tu-dominio.com`); necesaria para los enlaces de recuperar contraseña |
+| `SMTP_URL` | — | Servidor de correo, p. ej. `smtps://usuario:clave@smtp.servidor.com:465`. Sin esto, no se envían correos |
+| `MAIL_FROM` | — | Remitente, p. ej. `Homie Familia <no-responder@tu-dominio.com>` |
+| `LEGAL_NAME`, `LEGAL_ADDRESS`, `LEGAL_EMAIL` | — | Responsable, domicilio y correo de privacidad que aparecen en el Aviso de Privacidad |
+| `LEGAL_UPDATED` | — | Fecha de “última actualización” de los textos legales |
+| `BACKUP_DAYS` | `7` | Respaldos diarios a conservar en `DATA_DIR/backups` (0 = sin respaldos) |
 | `TZ_DEFAULT` | `America/Mexico_City` | Zona horaria si el teléfono no envía la suya (avisos con horario) |
 
 ## Notificaciones push
@@ -131,6 +141,13 @@ En Ajustes de la app web verás estos datos ya rellenados para cada persona.
 | POST | `/api/journeys` | Iniciar viaje vigilado (`placeId`, `minutes`, `tz`) |
 | POST | `/api/journeys/current/arrived\|extend\|cancel` | Terminar, pedir más tiempo (`minutes`) o cancelar |
 | GET/POST/DELETE | `/api/share` | Mis enlaces temporales (`minutes`: 5 a 1440) |
+| POST | `/api/password/forgot`, `/api/password/reset` | Recuperar contraseña por correo |
+| POST | `/api/me/2fa/setup`, `/api/me/2fa/enable`, `/api/me/2fa/disable` | Verificación en dos pasos |
+| POST | `/api/me/device-key` | Clave de OwnTracks (obligatoria con dos pasos) |
+| POST | `/api/me/logout-all`, `/api/me/delete`, `/api/me/accept-terms` | Cerrar otras sesiones, borrar cuenta, aceptar términos |
+| GET | `/api/me/export` | Descargar mis datos (JSON) |
+| GET | `/api/family/preview?code=` | Ver la familia antes de unirse |
+| POST | `/api/family/members/:id/remove`, `/api/family/owner` | Administración: sacar a alguien, pasar la administración |
 | GET | `/api/public/share/:token` | Vista pública del enlace (sin cuenta); página en `/s/:token` |
 
 ## Privacidad
