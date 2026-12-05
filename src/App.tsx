@@ -10,10 +10,8 @@ import { useLocationSharing } from './useLocationSharing'
 
 type Tab = 'family' | 'places' | 'alerts' | 'settings'
 
+// Las notificaciones del sistema llegan por push (service worker); aquí sólo vibramos en caso de SOS.
 function notify(e: FamilyEvent) {
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try { new Notification('Homie Familia', { body: e.message, icon: '/favicon.svg' }) } catch { /* móvil sin SW */ }
-  }
   if (e.type === 'sos' && 'vibrate' in navigator) navigator.vibrate([400, 200, 400, 200, 400])
 }
 
@@ -54,6 +52,7 @@ function Home({ me, setMe, state, setState, logout }: {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [flyTarget, setFlyTarget] = useState<[number, number] | null>(null)
   const [history, setHistory] = useState<[number, number][]>([])
+  const [historyHours, setHistoryHours] = useState(24)
   const [draft, setDraft] = useState<{ lat: number; lon: number; radius: number } | null>(null)
   const [picking, setPicking] = useState(false)
   const [toast, setToast] = useState<FamilyEvent | null>(null)
@@ -73,6 +72,7 @@ function Home({ me, setMe, state, setState, logout }: {
     })))
     socket.on('member-removed', ({ id }: { id: number }) => setState((s) => s && ({ ...s, members: s.members.filter((m) => m.id !== id) })))
     socket.on('places', (places: Place[]) => setState((s) => s && ({ ...s, places })))
+    socket.on('family', (family: FamilyState['family']) => setState((s) => s && ({ ...s, family })))
     socket.on('event', (e: FamilyEvent) => {
       setState((s) => s && ({ ...s, events: [e, ...s.events].slice(0, 50) }))
       if (e.userId !== me.id || e.type === 'sos') { setToast(e); notify(e); if (tabRef.current !== 'alerts') setUnread((n) => n + 1) }
@@ -82,17 +82,38 @@ function Home({ me, setMe, state, setState, logout }: {
     return () => { socket.disconnect() }
   }, [me.id, setState])
 
-  useEffect(() => {
-    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission()
-  }, [])
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), toast.type === 'sos' ? 15000 : 5000); return () => clearTimeout(t) }, [toast])
 
-  const selectMember = (m: Member) => {
+  const loadHistory = useCallback((id: number, hours: number) => {
+    api<{ points: { lat: number; lon: number }[] }>(`/history/${id}?hours=${hours}`)
+      .then((r) => setHistory(r.points.map((p) => [p.lat, p.lon]))).catch(() => setHistory([]))
+  }, [])
+
+  const selectMember = useCallback((m: Member) => {
     setSelectedId(m.id)
     if (m.location) setFlyTarget([m.location.lat, m.location.lon])
-    api<{ points: { lat: number; lon: number }[] }>(`/history/${m.id}?hours=24`)
-      .then((r) => setHistory(r.points.map((p) => [p.lat, p.lon]))).catch(() => setHistory([]))
+    loadHistory(m.id, historyHours)
+  }, [loadHistory, historyHours])
+
+  // Al abrir desde una notificación (/?member=ID) enfoca a esa persona.
+  const openedFromLink = useRef(false)
+  useEffect(() => {
+    if (openedFromLink.current) return
+    const id = Number(new URLSearchParams(window.location.search).get('member'))
+    const m = id ? state.members.find((x) => x.id === id) : undefined
+    if (!m) return
+    openedFromLink.current = true
+    window.history.replaceState(null, '', '/')
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    selectMember(m)
+  }, [state.members, selectMember])
+
+  const checkin = () => {
+    const c = position?.coords
+    api('/checkin', { body: c ? { lat: c.latitude, lon: c.longitude, acc: c.accuracy } : {} })
+      .then(() => setToast({ id: -1, userId: me.id, type: 'checkin', placeId: null, message: '✅ Avisaste a tu familia que estás bien', ts: Date.now() }))
+      .catch((e) => alert(e.message))
   }
 
   const sos = () => {
@@ -135,7 +156,22 @@ function Home({ me, setMe, state, setState, logout }: {
           ))}
         </nav>
         <div className="panel-body">
-          {tab === 'family' && <MembersPanel state={state} me={me} selectedId={selectedId} onSelect={selectMember} />}
+          {tab === 'family' && (
+            <>
+              <button className="checkin" onClick={checkin}>✅ Avisar que estoy bien</button>
+              <MembersPanel state={state} me={me} selectedId={selectedId} onSelect={selectMember} />
+              {selectedId && (
+                <div className="history-range">
+                  <span className="muted small">Recorrido:</span>
+                  {[[24, 'Hoy'], [72, '3 días'], [168, '7 días']].map(([h, label]) => (
+                    <button key={h} className={historyHours === h ? 'active' : ''}
+                      onClick={() => { setHistoryHours(Number(h)); loadHistory(selectedId, Number(h)) }}>{label}</button>
+                  ))}
+                  <button onClick={() => { setSelectedId(null); setHistory([]) }}>✕</button>
+                </div>
+              )}
+            </>
+          )}
           {tab === 'places' && (
             <PlacesPanel state={state} draft={draft} setDraft={(d) => { setDraft(d); if (d) setFlyTarget([d.lat, d.lon]) }}
               pickingOnMap={picking} setPickingOnMap={(b) => { setPicking(b); if (b && window.innerWidth < 700) setPanelOpen(false) }}

@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api, initials, timeAgo } from '../api'
+import { disablePush, enablePush, getPushStatus, pushIsIOS, type PushStatus } from '../push'
 import type { FamilyState, Member, Place, User } from '../types'
 
 const placeName = (places: Place[], ids: number[]) => places.find((p) => ids.includes(p.id))?.name
@@ -85,7 +86,7 @@ export function PlacesPanel({ state, draft, setDraft, pickingOnMap, setPickingOn
 }
 
 export function AlertsPanel({ state }: { state: FamilyState }) {
-  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪' }
+  const icon: Record<string, string> = { arrive: '🟢', leave: '🟠', sos: '🚨', join: '👋', 'leave-family': '🚪', battery: '🪫', speed: '🚗', checkin: '✅' }
   return (
     <ul className="list">
       {state.events.length === 0 && <li className="muted">Sin alertas por ahora.</li>}
@@ -111,6 +112,7 @@ export function SettingsPanel({ state, me, onMe, onState, onLeft, onLogout }: {
   }
   return (
     <div className="settings">
+      <NotificationsSection />
       <section>
         <h3>{state.family.name}</h3>
         <p className="muted small">Código de invitación</p>
@@ -139,6 +141,7 @@ export function SettingsPanel({ state, me, onMe, onState, onLeft, onLogout }: {
         </ul>
         <p className="muted small">OwnTracks también mostrará a tu familia dentro de su propio mapa.</p>
       </section>
+      <SpeedSection state={state} onState={onState} />
       <PasswordSection username={me.username} />
       <section className="row">
         <button onClick={() => confirm('¿Salir de esta familia?') && api('/family/leave', { body: {} }).then(onLeft)}>🚪 Salir de la familia</button>
@@ -167,6 +170,64 @@ function PasswordSection({ username }: { username: string }) {
         <button onClick={save} disabled={password.length < 8}>Cambiar</button>
       </div>
       {msg && <p className={msg.ok ? 'small' : 'error'}>{msg.text}</p>}
+    </section>
+  )
+}
+
+function NotificationsSection() {
+  const [status, setStatus] = useState<PushStatus | 'loading'>('loading')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  useEffect(() => { getPushStatus().then(setStatus).catch(() => setStatus('unsupported')) }, [])
+  const run = async (fn: () => Promise<PushStatus>) => {
+    setBusy(true); setMsg(null)
+    try { setStatus(await fn()) } catch (e) { setMsg((e as Error).message) } finally { setBusy(false) }
+  }
+  const test = async () => {
+    const r = await api<{ sent: number }>('/push/test', { body: {} }).catch(() => ({ sent: 0 }))
+    setMsg(r.sent ? 'Enviada. Debería llegarte en unos segundos.' : 'No se pudo enviar. Desactiva y vuelve a activar.')
+  }
+  return (
+    <section>
+      <h3>🔔 Notificaciones</h3>
+      <p className="small">Recibe avisos de llegadas, salidas, SOS, batería baja y exceso de velocidad aunque Homie esté cerrado.</p>
+      {status === 'loading' && <p className="muted small">Revisando…</p>}
+      {status === 'needs-install' && (
+        <div className="notice small">
+          En iPhone primero agrega Homie a tu pantalla de inicio:<br />
+          1. Abre esta página en <b>Safari</b>.<br />
+          2. Toca <b>Compartir</b> (cuadro con flecha ↑) → <b>“Agregar a pantalla de inicio”</b>.<br />
+          3. Abre Homie desde el ícono nuevo y vuelve aquí a activar las notificaciones.
+        </div>
+      )}
+      {status === 'unsupported' && <p className="muted small">Este navegador no admite notificaciones.{pushIsIOS() ? ' Necesitas iOS 16.4 o más reciente.' : ''}</p>}
+      {status === 'denied' && <p className="error">Bloqueaste las notificaciones. Actívalas en la configuración del teléfono para Homie y recarga.</p>}
+      {status === 'off' && <button className="primary" disabled={busy} onClick={() => run(enablePush)}>Activar notificaciones en este teléfono</button>}
+      {status === 'on' && (
+        <div className="row">
+          <span className="status on">● Activadas</span>
+          <button onClick={test}>Probar</button>
+          <button disabled={busy} onClick={() => run(disablePush)}>Desactivar</button>
+        </div>
+      )}
+      {msg && <p className="small">{msg}</p>}
+    </section>
+  )
+}
+
+function SpeedSection({ state, onState }: { state: FamilyState; onState: (s: FamilyState) => void }) {
+  const [value, setValue] = useState(String(state.family.speedLimit ?? 120))
+  const save = (v: number) => api<FamilyState>('/family', { method: 'PATCH', body: { speedLimit: v } }).then(onState).catch((e) => alert(e.message))
+  return (
+    <section>
+      <h3>🚗 Aviso de exceso de velocidad</h3>
+      <p className="small">Avisa a la familia si alguien va más rápido que este límite (necesita OwnTracks o la app abierta).</p>
+      <div className="row">
+        <select value={value} onChange={(e) => { setValue(e.target.value); save(Number(e.target.value)) }}>
+          <option value="0">Desactivado</option>
+          {[80, 90, 100, 110, 120, 130, 140].map((v) => <option key={v} value={v}>{v} km/h</option>)}
+        </select>
+      </div>
     </section>
   )
 }

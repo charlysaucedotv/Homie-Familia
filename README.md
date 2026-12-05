@@ -8,10 +8,13 @@ la ubicación de tu familia vive sólo en tu servidor.
 - 🗺️ **Mapa en vivo** (OpenStreetMap + Leaflet) con la ubicación de cada miembro, actualizada en tiempo real (Socket.IO).
 - 👨‍👩‍👧 **Círculo familiar** con código de invitación de 6 letras.
 - 📍 **Lugares / geocercas** (Casa, Escuela, Trabajo…) con avisos de **llegada y salida**.
-- 🔔 **Alertas** y notificaciones del navegador; historial de eventos.
-- 🚨 **Botón SOS** que avisa a toda la familia con tu ubicación.
+- 🔔 **Notificaciones push** aunque la app esté cerrada (llegadas, salidas, SOS, batería, velocidad).
+- 🚨 **Botón SOS** que avisa a toda la familia con tu ubicación (notificación urgente).
+- ✅ **“Estoy bien”**: avisa a todos con un toque.
+- 🪫 **Aviso de batería baja** (≤ 15 %) antes de que alguien se quede sin teléfono.
+- 🚗 **Aviso de exceso de velocidad** con límite configurable por familia.
 - 🔋 Batería, velocidad, precisión y “visto hace…” de cada miembro.
-- 🧭 **Historial de recorrido** de las últimas 24 h (toca a un miembro).
+- 🧭 **Historial de recorrido** de hoy, 3 o 7 días (toca a un miembro).
 - ⏸️ Pausar la ubicación cuando quieras.
 - 📱 **Rastreo en segundo plano** con la app gratuita [OwnTracks](https://owntracks.org) (iOS/Android).
 - 📲 Instalable como app (PWA) desde el navegador del celular.
@@ -78,6 +81,15 @@ y ponlo detrás de un proxy con HTTPS (Caddy, Nginx, Cloudflare Tunnel…).
 | `DATA_DIR` | `./data` | Carpeta de la base de datos SQLite |
 | `RETENTION_DAYS` | `30` | Días que se guarda el historial de ubicaciones |
 
+## Notificaciones push
+
+Se activan en **⚙️ Ajustes → 🔔 Notificaciones**, en cada teléfono.
+
+- **Android (Chrome):** toca “Activar notificaciones”.
+- **iPhone (iOS 16.4+):** primero abre Homie en **Safari** → Compartir → **Agregar a pantalla de inicio**, ábrelo desde ese ícono y luego actívalas. Apple sólo permite notificaciones web en apps agregadas a la pantalla de inicio.
+
+Las claves VAPID se generan solas la primera vez y se guardan en la base de datos (`DATA_DIR`). Opcional: `VAPID_SUBJECT` (por defecto un `mailto:` genérico).
+
 ## Rastreo en segundo plano (OwnTracks)
 
 Una página web no puede enviar la ubicación con el celular bloqueado. Para eso usa OwnTracks, que es libre y gratuita:
@@ -101,6 +113,9 @@ En Ajustes de la app web verás estos datos ya rellenados para cada persona.
 | GET | `/api/history/:userId?hours=24` | Recorrido |
 | POST/DELETE | `/api/places` | Geocercas |
 | POST | `/api/sos` | Alerta SOS |
+| POST | `/api/checkin` | Aviso “Estoy bien” |
+| PATCH | `/api/family` | Ajustes de familia (`speedLimit` en km/h, 0 = apagado) |
+| GET/POST | `/api/push/key`, `/api/push/subscribe`, `/api/push/unsubscribe`, `/api/push/test` | Notificaciones push |
 | POST | `/api/owntracks` | Endpoint para OwnTracks (Basic auth) |
 
 ## Privacidad
