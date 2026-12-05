@@ -1,73 +1,110 @@
-# React + TypeScript + Vite
+# 🏠 Homie Familia
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Tu propio “Life360”: rastreo familiar en tiempo real que **tú alojas**. Sin suscripciones, sin vender tus datos:
+la ubicación de tu familia vive sólo en tu servidor.
 
-Currently, two official plugins are available:
+## Funciones
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- 🗺️ **Mapa en vivo** (OpenStreetMap + Leaflet) con la ubicación de cada miembro, actualizada en tiempo real (Socket.IO).
+- 👨‍👩‍👧 **Círculo familiar** con código de invitación de 6 letras.
+- 📍 **Lugares / geocercas** (Casa, Escuela, Trabajo…) con avisos de **llegada y salida**.
+- 🔔 **Alertas** y notificaciones del navegador; historial de eventos.
+- 🚨 **Botón SOS** que avisa a toda la familia con tu ubicación.
+- 🔋 Batería, velocidad, precisión y “visto hace…” de cada miembro.
+- 🧭 **Historial de recorrido** de las últimas 24 h (toca a un miembro).
+- ⏸️ Pausar la ubicación cuando quieras.
+- 📱 **Rastreo en segundo plano** con la app gratuita [OwnTracks](https://owntracks.org) (iOS/Android).
+- 📲 Instalable como app (PWA) desde el navegador del celular.
 
-## React Compiler
+## Arquitectura
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+| Parte | Tecnología |
+|---|---|
+| Cliente | React 19 + TypeScript + Vite, Leaflet / react-leaflet |
+| Servidor | Node.js ≥ 22.13, Express 5, Socket.IO |
+| Base de datos | SQLite integrado en Node (`node:sqlite`), sin dependencias nativas |
+| Despliegue | Docker + Caddy (HTTPS automático) |
 
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```
+server/
+  index.js   API REST, tiempo real, geocercas, endpoint OwnTracks
+  db.js      esquema SQLite
+  auth.js    contraseñas (scrypt), sesiones, códigos de invitación
+src/
+  App.tsx                  pantalla principal y conexión en tiempo real
+  useLocationSharing.ts    envía la ubicación del navegador
+  components/              login, alta de familia, mapa y paneles
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+## Desarrollo local
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+npm install
+npm run dev        # servidor en :3001 + Vite en :5173 (con proxy)
 ```
+
+Abre http://localhost:5173, crea una cuenta, crea tu familia y comparte el código.
+(`localhost` cuenta como contexto seguro, así que el GPS funciona sin HTTPS en tu computadora.)
+
+## Ponerlo en producción
+
+> **Importante:** los navegadores sólo entregan la ubicación en sitios **HTTPS**.
+
+### Opción A — Docker (recomendada)
+
+Necesitas un servidor (un VPS de ~5 USD/mes, una Raspberry Pi, etc.) y un dominio apuntando a él.
+
+```bash
+echo "DOMAIN=familia.tudominio.com" > .env
+docker compose up -d
+```
+
+Caddy saca el certificado HTTPS solo. Los datos quedan en el volumen `homie-data`.
+
+### Opción B — Node directo
+
+```bash
+npm ci && npm run build
+PORT=3001 DATA_DIR=./data npm start
+```
+
+y ponlo detrás de un proxy con HTTPS (Caddy, Nginx, Cloudflare Tunnel…).
+
+### Variables de entorno
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `PORT` | `3001` | Puerto HTTP |
+| `DATA_DIR` | `./data` | Carpeta de la base de datos SQLite |
+| `RETENTION_DAYS` | `30` | Días que se guarda el historial de ubicaciones |
+
+## Rastreo en segundo plano (OwnTracks)
+
+Una página web no puede enviar la ubicación con el celular bloqueado. Para eso usa OwnTracks, que es libre y gratuita:
+
+1. Instala **OwnTracks** (App Store / Google Play).
+2. Ajustes → Conexión → Modo **HTTP**.
+3. URL: `https://familia.tudominio.com/api/owntracks`
+4. Usuario y contraseña: los mismos de tu cuenta de Homie.
+
+Sus ubicaciones aparecen en el mapa de Homie con geocercas y alertas, y OwnTracks mostrará a tu familia en su propio mapa.
+En Ajustes de la app web verás estos datos ya rellenados para cada persona.
+
+## API (resumen)
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| POST | `/api/register`, `/api/login` | Cuenta y sesión (token Bearer) |
+| POST | `/api/family`, `/api/family/join` | Crear / unirse con código |
+| GET | `/api/family/state` | Miembros, lugares y alertas |
+| POST | `/api/location` | Enviar ubicación |
+| GET | `/api/history/:userId?hours=24` | Recorrido |
+| POST/DELETE | `/api/places` | Geocercas |
+| POST | `/api/sos` | Alerta SOS |
+| POST | `/api/owntracks` | Endpoint para OwnTracks (Basic auth) |
+
+## Privacidad
+
+- Todo se guarda en tu propio SQLite; no hay servicios de terceros salvo las teselas del mapa de OpenStreetMap.
+- Contraseñas con `scrypt`; el historial se borra automáticamente tras `RETENTION_DAYS`.
+- Cada persona puede pausar su ubicación desde Ajustes.
