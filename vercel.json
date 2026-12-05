@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/:path*",
+      "destination": "https://homie-familia-production.up.railway.app/:path*",
+      "permanent": false
+    }
+  ]
+}
